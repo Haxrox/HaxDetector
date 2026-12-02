@@ -67,6 +67,21 @@ HaxDetector sends Discord embeds with camera, event/source timestamp, motion sco
 
 Webhook failures log Discord's HTTP status and response body to help diagnose rejected sends; the webhook URL is not logged.
 
+To send a diagnostic embed without processing a recording, run:
+
+```bash
+.venv/bin/python scripts/test_webhook.py --target motion --client urllib
+```
+
+The script reads webhook URLs from the ignored `config.json` and reports the HTTP status, response body, and relevant headers such as `CF-Ray`, without printing the webhook URL. Use `--target no-motion` or `--target both` to select other configured webhooks. To compare the `discord.py` synchronous client with the built-in `urllib` sender, install the optional dependencies and use `--client both`:
+
+```bash
+.venv/bin/python -m pip install -e '.[webhook-test]'
+.venv/bin/python scripts/test_webhook.py --target motion --client both
+```
+
+Each selected client sends a separate test message. A successful send confirms delivery only; a Cloudflare 1010 response indicates a client-signature block and may not be resolved by changing libraries.
+
 Logs are written under `logs/` by default. `latest.log` points to the active `HaxDetector.log`; it rotates at local midnight and retains up to 90 daily archives. The systemd service also forwards stdout/stderr to the user journal. The JSON `log_dir` setting or `--log-dir` changes the log location.
 
 Useful options:
