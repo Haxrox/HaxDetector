@@ -73,7 +73,10 @@ def send_embed(
     request = urllib.request.Request(
         webhook_url,
         data=data,
-        headers={"Content-Type": content_type},
+        headers={
+            "Content-Type": content_type,
+            "User-Agent": "HaxDetector/0.1.0",
+        },
         method="POST",
     )
     try:

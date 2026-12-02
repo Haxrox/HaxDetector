@@ -37,6 +37,7 @@ def test_send_embed_posts_discord_embed(monkeypatch):
     def fake_urlopen(request, timeout):
         captured["url"] = request.full_url
         captured["timeout"] = timeout
+        captured["user_agent"] = request.get_header("User-agent")
         captured["payload"] = json.loads(request.data)
         return Response()
 
@@ -49,6 +50,7 @@ def test_send_embed_posts_discord_embed(monkeypatch):
     )
 
     assert captured["url"] == "https://discord.example/webhook"
+    assert captured["user_agent"] == "HaxDetector/0.1.0"
     assert captured["payload"]["embeds"][0]["title"] == "No motion detected"
     assert captured["payload"]["embeds"][0]["fields"][0]["name"] == "Disk usage"
 
