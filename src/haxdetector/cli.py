@@ -1,9 +1,11 @@
 import argparse
+import json
 import logging
 import os
 import sys
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
+from typing import Any
 
 from haxdetector.models import DetectorConfig
 from haxdetector.object_detector import YoloXDetector
@@ -12,37 +14,34 @@ from haxdetector.watcher import DirectoryWatcher
 
 
 def build_parser() -> argparse.ArgumentParser:
-    input_dir = os.getenv("HAXDETECTOR_INPUT_DIR")
-    motion_dir = os.getenv("HAXDETECTOR_MOTION_DIR")
     parser = argparse.ArgumentParser(
         prog="haxdetector",
         description="Watch completed HaxArlo videos and create motion clips.",
     )
     parser.add_argument(
-        "--input-dir",
+        "--config",
         type=Path,
-        default=Path(input_dir) if input_dir else None,
+        default=Path("config.json"),
+        help="JSON configuration file",
     )
     parser.add_argument(
-        "--motion-dir",
+        "--input-dir",
+        action="append",
         type=Path,
-        default=Path(motion_dir) if motion_dir else None,
+        dest="input_dirs",
+        help="Input directory; repeat to replace the configured input_dirs list",
     )
+    parser.add_argument("--motion-dir", type=Path)
     parser.add_argument("--state-db", type=Path)
-    parser.add_argument("--motion-webhook-url", default=os.getenv("HAXDETECTOR_MOTION_WEBHOOK_URL"))
+    parser.add_argument("--motion-webhook-url")
     parser.add_argument(
         "--no-motion-webhook-url",
-        default=os.getenv("HAXDETECTOR_NO_MOTION_WEBHOOK_URL"),
+        default=None,
     )
     parser.add_argument(
         "--model-path",
         type=Path,
-        default=Path(
-            os.getenv(
-                "HAXDETECTOR_MODEL_PATH",
-                "models/object_detection_yolox_2022nov_int8.onnx",
-            )
-        ),
+        default=None,
     )
     parser.add_argument("--motion-only", action="store_true")
     parser.add_argument("--object-sample-fps", type=float, default=2.0)
@@ -61,12 +60,68 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--post-roll-seconds", type=float, default=60.0)
     parser.add_argument("--once", action="store_true", help="Scan once, then exit")
     parser.add_argument("--log-level", default="INFO")
-    parser.add_argument(
-        "--log-dir",
-        type=Path,
-        default=Path(os.getenv("HAXDETECTOR_LOG_DIR", "logs")),
-    )
+    parser.add_argument("--log-dir", type=Path)
     return parser
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ValueError(
+            f"Configuration file not found: {path}; copy config.example.json "
+            "to config.json and edit it"
+        ) from error
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid JSON in {path}: {error}") from error
+
+    if not isinstance(config, dict):
+        raise ValueError("Configuration JSON must contain an object")
+
+    supported_keys = {
+        "input_dirs",
+        "motion_dir",
+        "state_db",
+        "motion_webhook_url",
+        "no_motion_webhook_url",
+        "model_path",
+        "log_dir",
+    }
+    unknown_keys = set(config) - supported_keys
+    if unknown_keys:
+        raise ValueError(
+            "Unsupported configuration key(s): "
+            + ", ".join(sorted(unknown_keys))
+        )
+    input_dirs = config.get("input_dirs")
+    if input_dirs is not None and (
+        not isinstance(input_dirs, list)
+        or not input_dirs
+        or any(not isinstance(item, str) or not item for item in input_dirs)
+    ):
+        raise ValueError("input_dirs must be a non-empty list of directory paths")
+    for key in supported_keys - {"input_dirs"}:
+        value = config.get(key)
+        if value is not None and (
+            not isinstance(value, str) or not value
+        ):
+            raise ValueError(f"{key} must be a non-empty string or null")
+    return config
+
+
+def _config_path(value: str, config_file: Path) -> Path:
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else config_file.parent / path
+
+
+def _default_motion_dir(input_dirs: tuple[Path, ...]) -> Path:
+    input_parents = {path.resolve().parent for path in input_dirs}
+    if len(input_parents) != 1:
+        raise ValueError(
+            "input directories must share a parent when motion_dir is omitted; "
+            "set motion_dir in the JSON config or use --motion-dir"
+        )
+    return input_parents.pop() / "Motion"
 
 
 def configure_logging(log_dir: Path, log_level: str) -> None:
@@ -110,13 +165,63 @@ def configure_logging(log_dir: Path, log_level: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.input_dir is None:
-        parser.error("--input-dir or HAXDETECTOR_INPUT_DIR is required")
+    config_file = args.config.expanduser().resolve()
+    try:
+        config = load_config(config_file)
+    except ValueError as error:
+        parser.error(str(error))
+
+    if args.input_dirs is None:
+        args.input_dirs = tuple(
+            _config_path(value, config_file)
+            for value in (config.get("input_dirs") or [])
+        )
+    else:
+        args.input_dirs = tuple(path.expanduser() for path in args.input_dirs)
+
+    if not args.input_dirs:
+        parser.error("provide at least one --input-dir or configure input_dirs")
+
     if args.motion_dir is None:
-        parser.error("--motion-dir or HAXDETECTOR_MOTION_DIR is required")
+        configured_motion_dir = config.get("motion_dir")
+        if configured_motion_dir:
+            args.motion_dir = _config_path(configured_motion_dir, config_file)
+        else:
+            try:
+                args.motion_dir = _default_motion_dir(args.input_dirs)
+            except ValueError as error:
+                parser.error(str(error))
+
+    defaults = {
+        "state_db": None,
+        "model_path": "models/object_detection_yolox_2022nov_int8.onnx",
+        "log_dir": "logs",
+    }
+    for argument, key in (
+        ("state_db", "state_db"),
+        ("model_path", "model_path"),
+        ("log_dir", "log_dir"),
+    ):
+        if getattr(args, argument) is None:
+            value = config.get(key) or defaults[key]
+            if value is not None:
+                setattr(args, argument, _config_path(value, config_file))
+        else:
+            setattr(args, argument, getattr(args, argument).expanduser())
+
+    if args.motion_dir is not None:
+        args.motion_dir = args.motion_dir.expanduser()
+
+    if args.motion_webhook_url is None:
+        args.motion_webhook_url = config.get("motion_webhook_url")
+    if args.no_motion_webhook_url is None:
+        args.no_motion_webhook_url = config.get("no_motion_webhook_url")
+    if args.state_db is None:
+        args.state_db = Path.home() / ".local" / "state" / "haxdetector" / "state.sqlite3"
+
     if not args.motion_webhook_url or not args.no_motion_webhook_url:
         parser.error(
-            "both motion and no-motion webhook URLs are required via flags or environment"
+            "both motion and no-motion webhook URLs are required via flags or JSON config"
         )
     if args.poll_seconds <= 0:
         parser.error("--poll-seconds must be greater than zero")
@@ -130,8 +235,6 @@ def main(argv: list[str] | None = None) -> int:
 
     configure_logging(args.log_dir, args.log_level)
     logging.getLogger(__name__).info("Writing rotating logs under %s", args.log_dir)
-    args.motion_dir.mkdir(parents=True, exist_ok=True)
-    state_path = args.state_db or Path.home() / ".local" / "state" / "haxdetector" / "state.sqlite3"
     detector_config = DetectorConfig(
         sample_fps=args.sample_fps,
         motion_threshold=args.motion_threshold,
@@ -148,10 +251,10 @@ def main(argv: list[str] | None = None) -> int:
             args.object_nms_threshold,
         )
 
-    state = StateStore(state_path)
+    state = StateStore(args.state_db)
     try:
         watcher = DirectoryWatcher(
-            args.input_dir,
+            args.input_dirs,
             args.motion_dir,
             state,
             detector_config,

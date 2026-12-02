@@ -10,11 +10,11 @@ import haxdetector.processor as processor
 
 
 def _source_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
-    source_root = tmp_path / "input"
-    source = source_root / "Front Door" / "2026-07-19" / "Front Door-00-28-01.mp4"
+    source_root = tmp_path / "input" / "Front Door"
+    source = source_root / "2026-07-19" / "Front Door-00-28-01.mp4"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"untouched source")
-    motion_root = tmp_path / "motion"
+    motion_root = tmp_path / "motion" / "Front Door"
     return source_root, source, motion_root
 
 
@@ -48,6 +48,7 @@ def test_no_motion_uses_separate_webhook_and_reports_score_and_disk(
     assert sent[0][0][0] == "https://example.test/no-motion"
     assert sent[0][0][1] == "No motion detected"
     field_values = {name: value for name, value, _inline in sent[0][0][2]}
+    assert field_values["Camera"] == "Front Door"
     assert field_values["Maximum motion score"] == "0.00120"
     assert field_values["Motion threshold"] == "0.00300"
     assert "Source recording start" in field_values
@@ -109,7 +110,7 @@ def test_motion_clip_includes_object_details_and_keeps_source(tmp_path, monkeypa
     )
 
     assert len(clips) == 1
-    assert clips[0].parent == motion_root / "Front Door" / "2026-07-19"
+    assert clips[0].parent == motion_root / "2026-07-19"
     assert clips[0].name.startswith(
         "Front Door-00-28-01__motion-2026-07-19_00-29-"
     )

@@ -4,23 +4,25 @@ HaxDetector is a standalone, offline companion for HaxArlo. It watches a complet
 
 ## Input and output
 
-HaxDetector reads files recursively using this layout:
+HaxDetector reads each configured input directory recursively. Normally, configure one input directory per camera, each containing its date folders:
 
 ```text
-<input_dir>/
-  <camera name>/
-    <YYYY-MM-DD>/
-      <camera>-<HH-MM-SS>.mp4
+<camera input dir>/
+  <YYYY-MM-DD>/
+    <camera>-<HH-MM-SS>.mp4
 ```
 
-For each input it writes clips under the same camera/date path:
+The default motion root is a sibling `Motion` directory beside the input directories. HaxDetector separates each input by its directory basename:
 
 ```text
-<motion_dir>/
-  <camera name>/
-    <YYYY-MM-DD>/
-      <source-name>__motion-<event-start-local-time>.mp4
+<common parent>/
+  Motion/
+    <input directory basename>/
+      <YYYY-MM-DD>/
+        <source-name>__motion-<event-start-local-time>.mp4
 ```
+
+For inputs with different parents, set `motion_dir` explicitly in the JSON file or pass `--motion-dir`. Input directories must not overlap, and their basenames must be unique.
 
 The event timestamp is the first qualifying motion frame, translated to the server's local recording time. Filenames include the local UTC offset. The clip covers 60 seconds before motion starts through 60 seconds after it ends. Overlapping padded event windows are merged. If the event is too close to the source video's beginning or end, the clip uses the available footage and the embed marks the missing pre/post-roll.
 
@@ -38,10 +40,10 @@ Requirements: Python 3.10+, FFmpeg (`ffmpeg` and `ffprobe`) on `PATH`.
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 .venv/bin/python scripts/download_model.py
-cp .env.example .env
+cp config.example.json config.json
 ```
 
-Edit `.env` with the HaxArlo input directory, motion output directory, and both Discord webhook URLs. `.env` is ignored by Git. Paths can also be supplied or overridden directly on the command line.
+Edit `config.json` with the camera input directories and both Discord webhook URLs. `config.json` is ignored by Git. The supplied example is prefilled with the three camera directories from the server listing. If `motion_dir` is omitted, clips go to `Motion/<input directory basename>` beside the shared parent directory.
 
 ## Run
 
@@ -49,18 +51,19 @@ Edit `.env` with the HaxArlo input directory, motion output directory, and both 
 bash run.sh
 ```
 
-Command-line values take precedence over `.env`, so paths can be overridden without editing the file:
+Command-line values take precedence over JSON settings. Repeat `--input-dir` to replace the configured list, or pass `--config` to select another JSON file:
 
 ```bash
 bash run.sh \
-  --input-dir /path/to/arlo/output \
-  --motion-dir /path/to/motion_output \
+  --input-dir "/mnt/main_lv/Arlo/Arlo2 - Entrance" \
+  --input-dir "/mnt/main_lv/Arlo/Essential Spotlight - Garage" \
+  --motion-dir /mnt/main_lv/Arlo/Motion \
   --once
 ```
 
 HaxDetector sends Discord embeds with camera, event/source timestamp, motion score and threshold, recognized object types and confidence, bounding-box coordinates and an annotated snapshot when an object is detected, plus disk usage for the filesystem containing `motion_dir`, shown as both percent used and `used / total` in human-readable units.
 
-Logs are written under `logs/` by default. `latest.log` points to the active `HaxDetector.log`; it rotates at local midnight and retains up to 90 daily archives. The systemd service also forwards stdout/stderr to the user journal. `HAXDETECTOR_LOG_DIR` or `--log-dir` changes the log location.
+Logs are written under `logs/` by default. `latest.log` points to the active `HaxDetector.log`; it rotates at local midnight and retains up to 90 daily archives. The systemd service also forwards stdout/stderr to the user journal. The JSON `log_dir` setting or `--log-dir` changes the log location.
 
 Useful options:
 
@@ -94,7 +97,7 @@ The installer creates a user-level systemd unit, sets up the virtual environment
 bash deploy/install-user-service.sh
 ```
 
-On its first run it creates `.env` from `.env.example` and exits so you can fill in the directories and webhook URLs; rerun it after editing. It installs the unit at `~/.config/systemd/user/haxdetector.service` and configures automatic restart if the process exits. It also tries to enable user lingering so the service starts at boot before an interactive login. If the machine does not authorize that operation, the script warns that an administrator must enable lingering for the account.
+On its first run it creates `config.json` from `config.example.json` with restrictive permissions and exits so you can fill in the directories and webhook URLs; rerun it after editing. It installs the unit at `~/.config/systemd/user/haxdetector.service` and configures automatic restart if the process exits. It also tries to enable user lingering so the service starts at boot before an interactive login. If the machine does not authorize that operation, the script warns that an administrator must enable lingering for the account.
 
 Useful service commands:
 
@@ -104,7 +107,7 @@ systemctl --user restart haxdetector
 journalctl --user -u haxdetector -f
 ```
 
-The user unit runs as the installing account, so it uses that account's normal filesystem permissions. Its template deliberately avoids hard-coded input/output paths and `ReadOnlyPaths`/`ReadWritePaths`; those locations come from `.env` and may be on different mounts. `ProtectSystem=full` and `NoNewPrivileges=true` remain enabled. This is an independent service; it does not change or restart HaxArlo.
+The user unit runs as the installing account, so it uses that account's normal filesystem permissions. Its template deliberately avoids hard-coded input/output paths and `ReadOnlyPaths`/`ReadWritePaths`; those locations come from `config.json` and may be on different mounts. `ProtectSystem=full` and `NoNewPrivileges=true` remain enabled. This is an independent service; it does not change or restart HaxArlo.
 
 ## Packaging and model choice
 

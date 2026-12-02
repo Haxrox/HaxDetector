@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 import logging
 import time
 from pathlib import Path
@@ -43,7 +44,7 @@ class StabilityTracker:
 class DirectoryWatcher:
     def __init__(
         self,
-        input_root: Path,
+        input_roots: Path | Sequence[Path],
         motion_root: Path,
         state: StateStore,
         detector_config: DetectorConfig,
@@ -59,12 +60,32 @@ class DirectoryWatcher:
         object_detector: YoloXDetector | None = None,
         object_sample_fps: float = 2.0,
     ):
-        self.input_root = input_root.resolve()
+        if isinstance(input_roots, (str, Path)):
+            input_roots = (Path(input_roots),)
+        self.input_roots = tuple(Path(root).resolve() for root in input_roots)
+        if not self.input_roots:
+            raise ValueError("At least one input directory is required")
+        if len({root.name for root in self.input_roots}) != len(self.input_roots):
+            raise ValueError(
+                "Input directories must have unique base names for output separation"
+            )
+        for index, input_root in enumerate(self.input_roots):
+            if not input_root.is_dir():
+                raise NotADirectoryError(input_root)
+            for other_root in self.input_roots[index + 1 :]:
+                if (
+                    input_root in other_root.parents
+                    or other_root in input_root.parents
+                ):
+                    raise ValueError("Input directories must not overlap or nest")
+
         self.motion_root = motion_root.resolve()
-        if not self.input_root.is_dir():
-            raise NotADirectoryError(self.input_root)
-        if self.motion_root == self.input_root or self.input_root in self.motion_root.parents:
-            raise ValueError("motion_dir must not be inside input_dir")
+        for input_root in self.input_roots:
+            output_root = self.motion_root / input_root.name
+            if output_root == input_root or input_root in output_root.parents:
+                raise ValueError(
+                    f"Motion output for {input_root.name} must not be inside its input directory"
+                )
         if poll_seconds <= 0:
             raise ValueError("poll_seconds must be greater than zero")
         self.state = state
@@ -81,14 +102,16 @@ class DirectoryWatcher:
         self.object_sample_fps = object_sample_fps
 
     def scan_once(self, force_ready: bool = False) -> int:
-        candidates = {
-            path.resolve()
-            for path in self.input_root.rglob("*")
+        candidates = [
+            (input_root, path.resolve())
+            for input_root in self.input_roots
+            for path in input_root.rglob("*")
             if path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES
-        }
-        self.stability.forget_missing(candidates)
+        ]
+        existing = {source for _root, source in candidates}
+        self.stability.forget_missing(existing)
         completed_count = 0
-        for source in sorted(candidates):
+        for input_root, source in sorted(candidates, key=lambda item: item[1]):
             fingerprint = None
             try:
                 fingerprint = self.state.fingerprint(source)
@@ -104,8 +127,8 @@ class DirectoryWatcher:
                     probe_video(source, self.ffprobe)
 
                 process_video(
-                    self.input_root,
-                    self.motion_root,
+                    input_root,
+                    self.motion_root / input_root.name,
                     source,
                     self.detector_config,
                     self.motion_webhook_url,

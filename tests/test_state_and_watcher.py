@@ -61,7 +61,7 @@ def test_watcher_rejects_output_inside_input(tmp_path):
                 "https://example.test/no-motion",
             )
         except ValueError as error:
-            assert "must not be inside input_dir" in str(error)
+            assert "must not be inside its input directory" in str(error)
         else:
             raise AssertionError("Expected output/input overlap to be rejected")
     finally:
@@ -99,6 +99,52 @@ def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch):
         assert watcher.scan_once(force_ready=True) == 1
         assert watcher.scan_once(force_ready=True) == 0
         assert calls == [source.resolve()]
+    finally:
+        state.close()
+
+
+def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
+    tmp_path, monkeypatch
+):
+    import haxdetector.watcher as watcher_module
+
+    input_parent = tmp_path / "Arlo"
+    front_door = input_parent / "Front Door"
+    garage = input_parent / "Garage"
+    source_files = []
+    for camera_root in (front_door, garage):
+        source = camera_root / "2026-07-19" / f"{camera_root.name}.mp4"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"completed video")
+        source_files.append(source)
+
+    motion_root = input_parent / "Motion"
+    state = StateStore(tmp_path / "state.sqlite3")
+    calls = []
+    monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
+    monkeypatch.setattr(
+        watcher_module,
+        "process_video",
+        lambda *args: calls.append(args) or (),
+    )
+    watcher = DirectoryWatcher(
+        (front_door, garage),
+        motion_root,
+        state,
+        DetectorConfig(),
+        "https://example.test/motion",
+        "https://example.test/no-motion",
+        stable_seconds=0,
+        stable_observations=1,
+    )
+    try:
+        assert watcher.scan_once(force_ready=True) == 2
+        assert {
+            (call[0], call[1], call[2]) for call in calls
+        } == {
+            (front_door.resolve(), motion_root / "Front Door", source_files[0].resolve()),
+            (garage.resolve(), motion_root / "Garage", source_files[1].resolve()),
+        }
     finally:
         state.close()
 

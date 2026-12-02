@@ -4,8 +4,7 @@ Description=HaxDetector completed-video watcher
 [Service]
 Type=simple
 WorkingDirectory=@HAXDETECTOR_REPO@
-EnvironmentFile=@HAXDETECTOR_ENV_FILE@
-ExecStart=/bin/bash @HAXDETECTOR_RUN_SCRIPT@
+ExecStart=/bin/bash @HAXDETECTOR_RUN_SCRIPT@ --config @HAXDETECTOR_CONFIG@
 Restart=always
 RestartSec=10
 NoNewPrivileges=true

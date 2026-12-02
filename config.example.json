@@ -1,0 +1,11 @@
+{
+  "input_dirs": [
+    "<dir1>",
+    "<dir2>",
+    "<dir3>"
+  ],
+  "motion_webhook_url": "https://discord.com/api/webhooks/replace-me",
+  "no_motion_webhook_url": "https://discord.com/api/webhooks/replace-me",
+  "model_path": "models/object_detection_yolox_2022nov_int8.onnx",
+  "log_dir": "logs"
+}

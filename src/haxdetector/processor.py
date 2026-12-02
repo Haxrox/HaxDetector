@@ -15,8 +15,8 @@ from haxdetector.webhook import disk_usage_value, send_embed
 logger = logging.getLogger(__name__)
 
 
-def _camera_name(relative_path: Path) -> str:
-    return relative_path.parts[0] if len(relative_path.parts) > 1 else relative_path.parent.name
+def _camera_name(source_root: Path, relative_path: Path) -> str:
+    return relative_path.parts[0] if len(relative_path.parts) > 2 else source_root.name
 
 
 def process_video(
@@ -36,7 +36,7 @@ def process_video(
     if object_sample_fps <= 0:
         raise ValueError("object_sample_fps must be greater than zero")
     relative = source.resolve().relative_to(source_root.resolve())
-    camera = _camera_name(relative)
+    camera = _camera_name(source_root, relative)
     source_start = source_start_time(source)
     analysis = analyze_video(
         source,

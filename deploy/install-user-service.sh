@@ -4,17 +4,17 @@ umask 077
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 USER_NAME="$(id -un)"
-ENV_FILE="$REPO_ROOT/.env"
-EXAMPLE_ENV="$REPO_ROOT/.env.example"
+CONFIG_FILE="$REPO_ROOT/config.json"
+EXAMPLE_CONFIG="$REPO_ROOT/config.example.json"
 UNIT_TEMPLATE="$REPO_ROOT/deploy/haxdetector.service.example"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_FILE="$UNIT_DIR/haxdetector.service"
 VENV="$REPO_ROOT/.venv"
-MODEL="$REPO_ROOT/models/object_detection_yolox_2022nov_int8.onnx"
+DEFAULT_MODEL="$REPO_ROOT/models/object_detection_yolox_2022nov_int8.onnx"
 
-if [[ ! -f "$ENV_FILE" ]]; then
-    cp "$EXAMPLE_ENV" "$ENV_FILE"
-    printf 'Created %s. Edit it with your input/output directories and Discord webhooks, then rerun this script.\n' "$ENV_FILE"
+if [[ ! -f "$CONFIG_FILE" ]]; then
+    cp "$EXAMPLE_CONFIG" "$CONFIG_FILE"
+    printf 'Created %s. Edit the input directories, output directory (optional), and Discord webhooks, then rerun this script.\n' "$CONFIG_FILE"
     exit 1
 fi
 
@@ -32,16 +32,35 @@ if [[ ! -x "$VENV/bin/python" ]]; then
 fi
 "$VENV/bin/python" -m pip install -e "$REPO_ROOT"
 
+MODEL="$("$VENV/bin/python" - "$CONFIG_FILE" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+config_path = Path(sys.argv[1])
+config = json.loads(config_path.read_text(encoding="utf-8"))
+model_path = Path(
+    config.get("model_path", "models/object_detection_yolox_2022nov_int8.onnx")
+).expanduser()
+if not model_path.is_absolute():
+    model_path = config_path.parent / model_path
+print(model_path.resolve())
+PY
+)"
 if [[ ! -f "$MODEL" ]]; then
+    if [[ "$MODEL" != "$DEFAULT_MODEL" ]]; then
+        printf 'Configured object detection model does not exist: %s\n' "$MODEL" >&2
+        exit 1
+    fi
     "$VENV/bin/python" "$REPO_ROOT/scripts/download_model.py" --output-dir "$REPO_ROOT/models"
 fi
 
 mkdir -p "$UNIT_DIR"
-python3 - "$UNIT_TEMPLATE" "$UNIT_FILE" "$REPO_ROOT" <<'PY'
+python3 - "$UNIT_TEMPLATE" "$UNIT_FILE" "$REPO_ROOT" "$CONFIG_FILE" <<'PY'
 from pathlib import Path
 import sys
 
-template_path, unit_path, repo_root = map(Path, sys.argv[1:])
+template_path, unit_path, repo_root, config_path = map(Path, sys.argv[1:])
 
 
 def escape_unit_path(path: Path) -> str:
@@ -57,8 +76,8 @@ def quote_exec_argument(path: Path) -> str:
 
 replacements = {
     "@HAXDETECTOR_REPO@": escape_unit_path(repo_root),
-    "@HAXDETECTOR_ENV_FILE@": escape_unit_path(repo_root / ".env"),
     "@HAXDETECTOR_RUN_SCRIPT@": quote_exec_argument(repo_root / "run.sh"),
+    "@HAXDETECTOR_CONFIG@": quote_exec_argument(config_path),
 }
 content = template_path.read_text(encoding="utf-8")
 for token, value in replacements.items():
@@ -69,7 +88,8 @@ unit_path.write_text(content, encoding="utf-8")
 PY
 
 systemctl --user daemon-reload
-systemctl --user enable --now haxdetector.service
+systemctl --user enable haxdetector.service
+systemctl --user restart haxdetector.service
 
 if command -v loginctl >/dev/null 2>&1; then
     if loginctl enable-linger "$USER_NAME"; then
