@@ -1,18 +1,27 @@
+from collections import deque
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import logging
 import time
 from pathlib import Path
 from threading import Event
 
 from haxdetector.models import DetectorConfig
-from haxdetector.media import probe_video
+from haxdetector.media import probe_video, source_start_time
 from haxdetector.object_detector import YoloXDetector
 from haxdetector.processor import process_video
 from haxdetector.state import StateStore
 
 logger = logging.getLogger(__name__)
 VIDEO_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".avi"}
+
+
+def _recording_order(source: Path) -> tuple[float, str]:
+    try:
+        timestamp = source_start_time(source).timestamp()
+    except (OSError, OverflowError):
+        timestamp = float("inf")
+    return timestamp, str(source)
 
 
 class StabilityTracker:
@@ -60,7 +69,7 @@ class DirectoryWatcher:
         ffprobe: str = "ffprobe",
         object_detector: YoloXDetector | None = None,
         object_sample_fps: float = 2.0,
-        max_workers: int = 2,
+        max_workers: int | None = None,
         include_snapshot: bool = False,
     ):
         if isinstance(input_roots, (str, Path)):
@@ -91,7 +100,7 @@ class DirectoryWatcher:
                 )
         if poll_seconds <= 0:
             raise ValueError("poll_seconds must be greater than zero")
-        if (
+        if max_workers is not None and (
             isinstance(max_workers, bool)
             or not isinstance(max_workers, int)
             or max_workers < 1
@@ -159,44 +168,70 @@ class DirectoryWatcher:
         ]
         existing = {source for _root, source in candidates}
         self.stability.forget_missing(existing)
+        jobs_by_root = {root: deque() for root in self.input_roots}
+        for input_root, source in sorted(
+            candidates,
+            key=lambda item: _recording_order(item[1]),
+        ):
+            fingerprint = None
+            try:
+                fingerprint = self.state.fingerprint(source)
+                if self.state.is_complete(source, fingerprint):
+                    self.stability._seen.pop(source, None)
+                    continue
+                if not self.state.should_retry(source, fingerprint):
+                    continue
+                if not force_ready and not self.stability.observe(source):
+                    continue
+                jobs_by_root[input_root].append((source, fingerprint))
+            except Exception as error:
+                logger.exception("Failed to process %s: %s", source, error)
+                self._mark_failed(source, fingerprint, error)
+
         completed_count = 0
         with ThreadPoolExecutor(
-            max_workers=self.max_workers,
+            max_workers=min(
+                len(self.input_roots),
+                self.max_workers or len(self.input_roots),
+            ),
             thread_name_prefix="haxdetector",
         ) as executor:
             futures = {}
-            for input_root, source in sorted(candidates, key=lambda item: item[1]):
-                fingerprint = None
-                try:
-                    fingerprint = self.state.fingerprint(source)
-                    if self.state.is_complete(source, fingerprint):
-                        self.stability._seen.pop(source, None)
-                        continue
-                    if not self.state.should_retry(source, fingerprint):
-                        continue
-                    if not force_ready and not self.stability.observe(source):
-                        continue
-                    self.state.mark_processing(source, fingerprint)
-                    future = executor.submit(
-                        self._process_candidate,
-                        input_root,
-                        source,
-                        force_ready,
-                    )
-                    futures[future] = (source, fingerprint)
-                except Exception as error:
-                    logger.exception("Failed to process %s: %s", source, error)
-                    self._mark_failed(source, fingerprint, error)
 
-            for future in as_completed(futures):
-                source, fingerprint = futures[future]
-                try:
-                    future.result()
-                    self.state.mark_complete(source, fingerprint)
-                    completed_count += 1
-                except Exception as error:
-                    logger.exception("Failed to process %s: %s", source, error)
-                    self._mark_failed(source, fingerprint, error)
+            def submit_next(input_root: Path) -> None:
+                jobs = jobs_by_root[input_root]
+                while jobs:
+                    source, fingerprint = jobs.popleft()
+                    try:
+                        self.state.mark_processing(source, fingerprint)
+                        future = executor.submit(
+                            self._process_candidate,
+                            input_root,
+                            source,
+                            force_ready,
+                        )
+                    except Exception as error:
+                        logger.exception("Failed to process %s: %s", source, error)
+                        self._mark_failed(source, fingerprint, error)
+                        continue
+                    futures[future] = (input_root, source, fingerprint)
+                    break
+
+            for input_root in self.input_roots:
+                submit_next(input_root)
+
+            while futures:
+                completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    input_root, source, fingerprint = futures.pop(future)
+                    try:
+                        future.result()
+                        self.state.mark_complete(source, fingerprint)
+                        completed_count += 1
+                    except Exception as error:
+                        logger.exception("Failed to process %s: %s", source, error)
+                        self._mark_failed(source, fingerprint, error)
+                    submit_next(input_root)
         return completed_count
 
     def run_forever(self, stop_event: Event | None = None) -> None:

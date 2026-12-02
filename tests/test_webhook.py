@@ -1,5 +1,8 @@
 import json
 from io import BytesIO
+from urllib.error import HTTPError
+
+import pytest
 
 from haxdetector.webhook import disk_usage_value, human_bytes, send_embed
 
@@ -80,4 +83,32 @@ def test_send_embed_uploads_detection_snapshot(monkeypatch):
     assert b'"url": "attachment://detection.jpg"' in captured["data"]
     assert b'filename="detection.jpg"' in captured["data"]
     assert b"fake-jpeg-data" in captured["data"]
+
+
+def test_send_embed_reports_discord_error_body_without_webhook_url(
+    monkeypatch,
+):
+    webhook_url = "https://discord.example/webhook/private-token"
+
+    def fake_urlopen(_request, timeout):
+        raise HTTPError(
+            webhook_url,
+            403,
+            "Forbidden",
+            {},
+            BytesIO(b'{"message":"Missing Access","code":50001}'),
+        )
+
+    monkeypatch.setattr("haxdetector.webhook.urllib.request.urlopen", fake_urlopen)
+
+    with pytest.raises(RuntimeError, match="HTTP 403") as error:
+        send_embed(
+            webhook_url,
+            "Motion detected",
+            [("Camera", "Front Door", True)],
+            color=0xED4245,
+        )
+
+    assert "Missing Access" in str(error.value)
+    assert "private-token" not in str(error.value)
 

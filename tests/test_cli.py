@@ -135,7 +135,7 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
     assert cli.main(["--config", str(config_path), "--motion-only", "--once"]) == 0
     assert captured["args"][0] == (front_door, garage)
     assert captured["args"][1] == tmp_path / "Motion"
-    assert captured["max_workers"] == 2
+    assert captured["max_workers"] is None
     assert not captured["include_snapshot"]
     assert captured["force_ready"]
 

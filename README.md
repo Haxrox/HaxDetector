@@ -32,6 +32,8 @@ On motion candidates, HaxDetector runs OpenCV Zoo's YOLOX COCO object detector o
 
 The watcher waits for a file to stop changing and for `ffprobe` to read it before analysis. Since HaxDetector works on finalized recordings, alerts are delayed until the recording closes and the file has been analyzed. It scans existing files on startup and records processed inputs in a SQLite database so a restart does not normally repeat completed work. Some source files can be zero-byte or unfinalized; those are retried and logged, never removed.
 
+Each input directory has one worker. That worker processes its eligible recordings oldest-to-newest using the recording date/time in the path or filename, falling back to file modification time when needed. Files within a directory are never split; different directories run concurrently. New files discovered while a backlog is processing are picked up by the next scan after the current queues drain.
+
 ## Install
 
 Requirements: Python 3.10+, FFmpeg (`ffmpeg` and `ffprobe`) on `PATH`.
@@ -63,6 +65,8 @@ bash run.sh \
 
 HaxDetector sends Discord embeds with camera, event/source timestamp, motion score and threshold, recognized object types and confidence, bounding-box coordinates, and disk usage for the filesystem containing `motion_dir`, shown as both percent used and `used / total` in human-readable units. Annotated image attachments are opt-in.
 
+Webhook failures log Discord's HTTP status and response body to help diagnose rejected sends; the webhook URL is not logged.
+
 Logs are written under `logs/` by default. `latest.log` points to the active `HaxDetector.log`; it rotates at local midnight and retains up to 90 daily archives. The systemd service also forwards stdout/stderr to the user journal. The JSON `log_dir` setting or `--log-dir` changes the log location.
 
 Useful options:
@@ -71,7 +75,7 @@ Useful options:
 --once                       Process probeable inputs now, then exit (only after capture has finished)
 --poll-seconds 15            Directory rescan interval
 --stable-seconds 60          Minimum unchanged period before probing
---max-workers 2              Maximum concurrent video-processing jobs (set 1 for sequential processing)
+--max-workers N              Cap concurrent directory workers (default: one per input directory)
 --include-snapshot           Attach an annotated snapshot to the motion webhook (off by default)
 --sample-fps 4               Frames analyzed per second of source video
 --object-sample-fps 2        Maximum object-inference rate during motion
@@ -87,9 +91,9 @@ Useful options:
 
 The motion detector uses OpenCV MOG2 foreground extraction and connected-component filtering. Thresholds should be calibrated on representative day/night, weather, lighting, and camera-motion footage. Do not treat the default score as a universal high-accuracy setting: validate precision, recall, and false positives on labeled examples before unattended deployment. The object detector is the OpenCV Zoo YOLOX model (Apache-2.0, COCO classes); its confidence and labels are likewise not guaranteed for every camera, scene, or object. Review representative local recordings before relying on alerts. The INT8 model is the default for lower CPU cost; FP32 weights can be selected with `python scripts/download_model.py --precision fp32`. Inference runs on CPU, not the GTX 750 Ti.
 
-The target host information supplied for deployment is a dual-socket Xeon E5-2687W v4 system with 48 logical CPUs, 121 GiB RAM, and a 2 GiB GeForce GTX 750 Ti. The current pipeline uses CPU inference. A local smoke run measured about 0.11 seconds for one INT8 YOLOX inference on a 1920x1072 frame; inference is limited to motion candidates, so at the default 2 frames/second it is unlikely to need GPU acceleration. Up to `max_workers` videos are processed concurrently (default 2); set it to 1 for sequential processing. Because detection and clip encoding share CPU and disk resources with HaxArlo, benchmark representative recordings on the host and tune this limit before unattended operation.
+The target host information supplied for deployment is a dual-socket Xeon E5-2687W v4 system with 48 logical CPUs, 121 GiB RAM, and a 2 GiB GeForce GTX 750 Ti. The current pipeline uses CPU inference. A local smoke run measured about 0.11 seconds for one INT8 YOLOX inference on a 1920x1072 frame; inference is limited to motion candidates, so at the default 2 frames/second it is unlikely to need GPU acceleration. By default, one worker handles each input directory, processing that directory's files sequentially; `max_workers` or `--max-workers` can cap concurrent directories. Because detection and clip encoding share CPU and disk resources with HaxArlo, benchmark representative recordings on the host and tune this limit before unattended operation.
 
-Persistent state defaults to `~/.local/state/haxdetector/state.sqlite3`, outside both the source and motion trees. Failures are retried with exponential backoff; the original videos remain untouched.
+Persistent state defaults to `~/.local/state/haxdetector/state.sqlite3`, outside both the source and motion trees. The database stores each resolved source path and its size/modified-time fingerprint, along with processing status, attempt count, last error, and retry time. A deleted source does not remove its database row; rows are not currently pruned automatically. Database growth is therefore proportional to distinct file versions, not polling frequency. Failures are retried with exponential backoff; the original videos remain untouched.
 
 ## User service
 

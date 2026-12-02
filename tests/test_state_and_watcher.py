@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Lock
 
 from haxdetector.models import DetectorConfig
 from haxdetector.state import StateStore
@@ -107,6 +107,49 @@ def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch, capl
         state.close()
 
 
+def test_watcher_processes_files_oldest_first_within_a_directory(
+    tmp_path, monkeypatch
+):
+    import haxdetector.watcher as watcher_module
+
+    input_root = tmp_path / "Camera"
+    recordings = (
+        input_root / "2026-07-20" / "Camera-09-00-00.mp4",
+        input_root / "2026-07-19" / "Camera-10-00-00.mp4",
+        input_root / "2026-07-19" / "Camera-08-00-00.mp4",
+    )
+    for source in recordings:
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"completed video")
+
+    calls = []
+    state = StateStore(tmp_path / "state.sqlite3")
+    monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
+    monkeypatch.setattr(
+        watcher_module,
+        "process_video",
+        lambda *args: calls.append(args[2]) or (),
+    )
+    watcher = DirectoryWatcher(
+        input_root,
+        tmp_path / "Motion",
+        state,
+        DetectorConfig(),
+        "https://example.test/motion",
+        "https://example.test/no-motion",
+        stable_seconds=0,
+        stable_observations=1,
+    )
+    try:
+        assert watcher.scan_once(force_ready=True) == 3
+        assert calls == [
+            source.resolve()
+            for source in (recordings[2], recordings[1], recordings[0])
+        ]
+    finally:
+        state.close()
+
+
 def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
     tmp_path, monkeypatch
 ):
@@ -117,22 +160,41 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
     garage = input_parent / "Garage"
     source_files = []
     for camera_root in (front_door, garage):
-        source = camera_root / "2026-07-19" / f"{camera_root.name}.mp4"
-        source.parent.mkdir(parents=True)
-        source.write_bytes(b"completed video")
-        source_files.append(source)
+        for index in range(2):
+            source = (
+                camera_root
+                / "2026-07-19"
+                / f"{camera_root.name}-{index}.mp4"
+            )
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(b"completed video")
+            source_files.append(source)
 
     motion_root = input_parent / "Motion"
     state = StateStore(tmp_path / "state.sqlite3")
     calls = []
     start_together = Barrier(2)
+    active_lock = Lock()
+    active_by_root = {}
+    max_active_by_root = {}
 
     monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
 
     def fake_process(*args):
-        start_together.wait(timeout=3)
-        calls.append(args)
-        return ()
+        input_root = args[0]
+        with active_lock:
+            active_by_root[input_root] = active_by_root.get(input_root, 0) + 1
+            max_active_by_root[input_root] = max(
+                max_active_by_root.get(input_root, 0),
+                active_by_root[input_root],
+            )
+        try:
+            start_together.wait(timeout=3)
+            calls.append(args)
+            return ()
+        finally:
+            with active_lock:
+                active_by_root[input_root] -= 1
 
     monkeypatch.setattr(
         watcher_module,
@@ -150,12 +212,22 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
         stable_observations=1,
     )
     try:
-        assert watcher.scan_once(force_ready=True) == 2
+        assert watcher.scan_once(force_ready=True) == 4
         assert {
             (call[0], call[1], call[2]) for call in calls
         } == {
-            (front_door.resolve(), motion_root / "Front Door", source_files[0].resolve()),
-            (garage.resolve(), motion_root / "Garage", source_files[1].resolve()),
+            (
+                input_root.resolve(),
+                motion_root / input_root.name,
+                source.resolve(),
+            )
+            for input_root in (front_door, garage)
+            for source in source_files
+            if source.is_relative_to(input_root)
+        }
+        assert max_active_by_root == {
+            front_door.resolve(): 1,
+            garage.resolve(): 1,
         }
     finally:
         state.close()

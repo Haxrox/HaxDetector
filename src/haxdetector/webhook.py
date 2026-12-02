@@ -1,6 +1,7 @@
 import json
 import shutil
 import uuid
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Iterable
@@ -75,7 +76,19 @@ def send_embed(
         headers={"Content-Type": content_type},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        if response.status < 200 or response.status >= 300:
-            raise RuntimeError(f"Discord webhook returned HTTP {response.status}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.status < 200 or response.status >= 300:
+                raise RuntimeError(
+                    f"Discord webhook returned HTTP {response.status}"
+                )
+    except urllib.error.HTTPError as error:
+        try:
+            response_body = error.read(2048).decode("utf-8", errors="replace").strip()
+        finally:
+            error.close()
+        details = f": {response_body}" if response_body else ""
+        raise RuntimeError(
+            f"Discord webhook returned HTTP {error.code}{details}"
+        ) from error
 

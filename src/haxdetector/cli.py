@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-workers",
         type=int,
         default=None,
-        help="Maximum number of videos to process concurrently (default: 2)",
+        help="Cap concurrent directory workers (default: one per input directory)",
     )
     parser.add_argument("--sample-fps", type=float, default=4.0)
     parser.add_argument("--motion-threshold", type=float, default=0.003)
@@ -252,8 +252,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.object_sample_fps <= 0:
         parser.error("--object-sample-fps must be greater than zero")
     if args.max_workers is None:
-        args.max_workers = config.get("max_workers") or 2
-    if args.max_workers < 1:
+        args.max_workers = config.get("max_workers")
+    if args.max_workers is not None and args.max_workers < 1:
         parser.error("--max-workers must be at least one")
     if args.include_snapshot is None:
         args.include_snapshot = config.get("include_snapshot", False)
