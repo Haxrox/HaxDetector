@@ -1,0 +1,65 @@
+import numpy as np
+import pytest
+
+from haxdetector.object_detector import YoloXDetector
+
+
+class FakeNet:
+    def __init__(self):
+        self.output = np.zeros((1, 8400, 85), dtype=np.float32)
+        self.output[0, 0, :6] = [5.0, 5.0, 2.0, 2.0, 1.0, 0.9]
+        self.input = None
+
+    def setPreferableBackend(self, _backend):
+        pass
+
+    def setPreferableTarget(self, _target):
+        pass
+
+    def setInput(self, input_blob):
+        self.input = input_blob
+
+    def forward(self):
+        return self.output
+
+
+def test_yolox_returns_confident_person_box_in_source_coordinates(tmp_path, monkeypatch):
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"model")
+    net = FakeNet()
+    monkeypatch.setattr(
+        "haxdetector.object_detector.cv2.dnn.readNetFromONNX",
+        lambda _path: net,
+    )
+    detector = YoloXDetector(model_path, confidence_threshold=0.35)
+
+    detections = detector.detect(
+        np.zeros((640, 640, 3), dtype=np.uint8),
+        timestamp_seconds=12.5,
+    )
+
+    assert len(detections) == 1
+    detection = detections[0]
+    assert detection.label == "person"
+    assert detection.confidence == pytest.approx(0.9)
+    assert detection.timestamp_seconds == 12.5
+    assert (detection.x1, detection.y1, detection.x2, detection.y2) == (10, 10, 70, 70)
+    assert detection.frame_width == 640
+    assert detection.frame_height == 640
+
+
+def test_yolox_preprocesses_frame_as_rgb_without_normalizing(tmp_path, monkeypatch):
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"model")
+    net = FakeNet()
+    monkeypatch.setattr(
+        "haxdetector.object_detector.cv2.dnn.readNetFromONNX",
+        lambda _path: net,
+    )
+    detector = YoloXDetector(model_path)
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    frame[0, 0] = (0, 0, 255)
+
+    detector.detect(frame, 0.0)
+
+    assert tuple(net.input[0, :, 0, 0]) == (255.0, 0.0, 0.0)

@@ -1,0 +1,17 @@
+[Unit]
+Description=HaxDetector completed-video watcher
+
+[Service]
+Type=simple
+WorkingDirectory=@HAXDETECTOR_REPO@
+EnvironmentFile=@HAXDETECTOR_ENV_FILE@
+ExecStart=/bin/bash @HAXDETECTOR_RUN_SCRIPT@
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

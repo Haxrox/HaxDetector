@@ -1,0 +1,12 @@
+.venv/
+.env
+/logs/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.egg-info/
+.haxdetector/
+motion_output/
+models/*.onnx
+models/*.partial
+

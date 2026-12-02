@@ -1,0 +1,177 @@
+import logging
+from datetime import timedelta
+from pathlib import Path
+
+from haxdetector.analysis import analyze_video, merge_padded_windows
+from haxdetector.media import (
+    extract_clip,
+    format_event_timestamp,
+    source_start_time,
+)
+from haxdetector.models import DetectorConfig
+from haxdetector.object_detector import YoloXDetector, detection_snapshot
+from haxdetector.webhook import disk_usage_value, send_embed
+
+logger = logging.getLogger(__name__)
+
+
+def _camera_name(relative_path: Path) -> str:
+    return relative_path.parts[0] if len(relative_path.parts) > 1 else relative_path.parent.name
+
+
+def process_video(
+    source_root: Path,
+    motion_root: Path,
+    source: Path,
+    detector_config: DetectorConfig,
+    motion_webhook_url: str,
+    no_motion_webhook_url: str,
+    pre_roll_seconds: float = 60.0,
+    post_roll_seconds: float = 60.0,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+    object_detector: YoloXDetector | None = None,
+    object_sample_fps: float = 2.0,
+) -> tuple[Path, ...]:
+    if object_sample_fps <= 0:
+        raise ValueError("object_sample_fps must be greater than zero")
+    relative = source.resolve().relative_to(source_root.resolve())
+    camera = _camera_name(relative)
+    source_start = source_start_time(source)
+    analysis = analyze_video(
+        source,
+        detector_config,
+        ffprobe,
+        object_detector,
+        object_sample_fps,
+    )
+    motion_root.mkdir(parents=True, exist_ok=True)
+    usage = disk_usage_value(motion_root)
+
+    if not analysis.events:
+        send_embed(
+            no_motion_webhook_url,
+            "No motion detected",
+            [
+                ("Camera", camera, True),
+                ("Video", relative.name, False),
+                ("Video date", source_start.date().isoformat(), True),
+                ("Source recording start", source_start.isoformat(), False),
+                (
+                    "Maximum motion score",
+                    f"{analysis.max_motion_score:.5f}",
+                    True,
+                ),
+                ("Motion threshold", f"{detector_config.motion_threshold:.5f}", True),
+                ("Disk usage", usage, False),
+            ],
+            color=0x5865F2,
+        )
+        return ()
+
+    windows = merge_padded_windows(
+        analysis.events,
+        analysis.duration_seconds,
+        pre_roll_seconds,
+        post_roll_seconds,
+    )
+    output_dir = motion_root / relative.parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_paths: list[Path] = []
+
+    for index, window in enumerate(windows, start=1):
+        event_time = source_start + timedelta(seconds=window.event_start_seconds)
+        stamp = format_event_timestamp(event_time)
+        destination = output_dir / (
+            f"{source.stem}__motion-{stamp}-{index:02d}.mp4"
+        )
+        if not destination.exists():
+            clip_detections = tuple(
+                detection
+                for detection in analysis.object_detections
+                if window.clip_start_seconds
+                <= detection.timestamp_seconds
+                <= window.clip_end_seconds
+            )
+            extract_clip(
+                source,
+                destination,
+                window.clip_start_seconds,
+                window.clip_end_seconds,
+                ffmpeg,
+                clip_detections,
+                1.0 / object_sample_fps,
+            )
+        output_paths.append(destination)
+
+        event_detections = tuple(
+            detection
+            for detection in analysis.object_detections
+            if window.event_start_seconds
+            <= detection.timestamp_seconds
+            <= window.event_end_seconds
+        )
+        confidence_by_label: dict[str, float] = {}
+        for detection in event_detections:
+            confidence_by_label[detection.label] = max(
+                confidence_by_label.get(detection.label, 0.0),
+                detection.confidence,
+            )
+        object_summary = (
+            ", ".join(
+                f"{label} ({confidence:.0%})"
+                for label, confidence in sorted(
+                    confidence_by_label.items(),
+                    key=lambda item: item[1],
+                    reverse=True,
+                )
+            )
+            or "Unclassified motion (no known object met the threshold)"
+        )
+        box_summary = "; ".join(
+            (
+                f"{detection.label} at +{detection.timestamp_seconds - window.clip_start_seconds:.1f}s: "
+                f"({detection.x1},{detection.y1})-({detection.x2},{detection.y2}), "
+                f"{detection.confidence:.0%}"
+            )
+            for detection in sorted(
+                event_detections,
+                key=lambda item: item.confidence,
+                reverse=True,
+            )[:3]
+        ) or "No object box"
+        image_attachment = None
+        if event_detections:
+            best_detection = max(
+                event_detections,
+                key=lambda detection: detection.confidence,
+            )
+            image_attachment = detection_snapshot(source, best_detection)
+
+        padding_note = []
+        if window.missing_pre_roll:
+            padding_note.append("pre-roll is shorter than requested")
+        if window.missing_post_roll:
+            padding_note.append("post-roll is shorter than requested")
+        note = "; ".join(padding_note) if padding_note else "Full event padding available"
+        send_embed(
+            motion_webhook_url,
+            "Motion detected",
+            [
+                ("Camera", camera, True),
+                ("Event start", event_time.isoformat(), False),
+                ("Motion score", f"{window.peak_score:.5f}", True),
+                ("Motion threshold", f"{detector_config.motion_threshold:.5f}", True),
+                ("Detected types", object_summary, False),
+                ("Bounding boxes", box_summary, False),
+                ("Merged events", str(window.event_count), True),
+                ("Clip", destination.name, False),
+                ("Clip coverage", note, False),
+                ("Disk usage", disk_usage_value(motion_root), False),
+            ],
+            color=0xED4245,
+            image_attachment=image_attachment,
+        )
+    logger.info("Wrote %d motion clip(s) for %s", len(output_paths), source)
+    return tuple(output_paths)
+
