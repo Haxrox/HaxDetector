@@ -123,6 +123,7 @@ class DirectoryWatcher:
                 if not force_ready and not self.stability.observe(source):
                     continue
                 self.state.mark_processing(source, fingerprint)
+                logger.info("Processing video %s", source)
                 if force_ready:
                     probe_video(source, self.ffprobe)
 

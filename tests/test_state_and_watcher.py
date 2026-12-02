@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 from haxdetector.models import DetectorConfig
@@ -68,7 +69,7 @@ def test_watcher_rejects_output_inside_input(tmp_path):
         state.close()
 
 
-def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch):
+def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch, caplog):
     import haxdetector.watcher as watcher_module
 
     input_root = tmp_path / "input"
@@ -96,9 +97,11 @@ def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch):
         stable_observations=1,
     )
     try:
-        assert watcher.scan_once(force_ready=True) == 1
+        with caplog.at_level(logging.INFO, logger="haxdetector.watcher"):
+            assert watcher.scan_once(force_ready=True) == 1
         assert watcher.scan_once(force_ready=True) == 0
         assert calls == [source.resolve()]
+        assert f"Processing video {source.resolve()}" in caplog.text
     finally:
         state.close()
 
