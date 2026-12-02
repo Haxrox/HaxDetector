@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import Lock
 
 import cv2
 import numpy as np
@@ -45,6 +46,7 @@ class YoloXDetector:
         self.net = cv2.dnn.readNetFromONNX(str(model_path))
         self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
         self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        self._inference_lock = Lock()
         self._grids, self._expanded_strides = self._make_anchors()
 
     @classmethod
@@ -85,8 +87,9 @@ class YoloXDetector:
         padded[:resized_height, :resized_width] = resized
         blob = np.ascontiguousarray(np.transpose(padded, (2, 0, 1))[None, ...])
 
-        self.net.setInput(blob)
-        outputs = np.asarray(self.net.forward(), dtype=np.float32).reshape(-1, 85)
+        with self._inference_lock:
+            self.net.setInput(blob)
+            outputs = np.asarray(self.net.forward(), dtype=np.float32).reshape(-1, 85)
         if outputs.shape[0] != self._grids.shape[0]:
             raise ValueError(
                 f"Unexpected YOLOX output shape: {outputs.shape}; "

@@ -47,9 +47,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--object-sample-fps", type=float, default=2.0)
     parser.add_argument("--object-confidence-threshold", type=float, default=0.35)
     parser.add_argument("--object-nms-threshold", type=float, default=0.45)
+    parser.add_argument(
+        "--include-snapshot",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Attach an annotated detection snapshot to motion webhooks",
+    )
     parser.add_argument("--poll-seconds", type=float, default=15.0)
     parser.add_argument("--stable-seconds", type=float, default=60.0)
     parser.add_argument("--stable-observations", type=int, default=3)
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Maximum number of videos to process concurrently (default: 2)",
+    )
     parser.add_argument("--sample-fps", type=float, default=4.0)
     parser.add_argument("--motion-threshold", type=float, default=0.003)
     parser.add_argument("--min-component-ratio", type=float, default=0.0005)
@@ -86,6 +98,8 @@ def load_config(path: Path) -> dict[str, Any]:
         "no_motion_webhook_url",
         "model_path",
         "log_dir",
+        "max_workers",
+        "include_snapshot",
     }
     unknown_keys = set(config) - supported_keys
     if unknown_keys:
@@ -100,12 +114,22 @@ def load_config(path: Path) -> dict[str, Any]:
         or any(not isinstance(item, str) or not item for item in input_dirs)
     ):
         raise ValueError("input_dirs must be a non-empty list of directory paths")
-    for key in supported_keys - {"input_dirs"}:
+    for key in supported_keys - {"input_dirs", "max_workers", "include_snapshot"}:
         value = config.get(key)
         if value is not None and (
             not isinstance(value, str) or not value
         ):
             raise ValueError(f"{key} must be a non-empty string or null")
+    max_workers = config.get("max_workers")
+    if max_workers is not None and (
+        isinstance(max_workers, bool)
+        or not isinstance(max_workers, int)
+        or max_workers < 1
+    ):
+        raise ValueError("max_workers must be a positive integer")
+    include_snapshot = config.get("include_snapshot")
+    if "include_snapshot" in config and not isinstance(include_snapshot, bool):
+        raise ValueError("include_snapshot must be a boolean")
     return config
 
 
@@ -227,6 +251,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--poll-seconds must be greater than zero")
     if args.object_sample_fps <= 0:
         parser.error("--object-sample-fps must be greater than zero")
+    if args.max_workers is None:
+        args.max_workers = config.get("max_workers") or 2
+    if args.max_workers < 1:
+        parser.error("--max-workers must be at least one")
+    if args.include_snapshot is None:
+        args.include_snapshot = config.get("include_snapshot", False)
     if not args.motion_only and not args.model_path.is_file():
         parser.error(
             f"model not found: {args.model_path}; run scripts/download_model.py "
@@ -267,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
             args.post_roll_seconds,
             object_detector=object_detector,
             object_sample_fps=args.object_sample_fps,
+            max_workers=args.max_workers,
+            include_snapshot=args.include_snapshot,
         )
         if args.once:
             watcher.scan_once(force_ready=True)

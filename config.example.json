@@ -4,6 +4,8 @@
     "<dir2>",
     "<dir3>"
   ],
+  "max_workers": 2,
+  "include_snapshot": false,
   "motion_webhook_url": "https://discord.com/api/webhooks/replace-me",
   "no_motion_webhook_url": "https://discord.com/api/webhooks/replace-me",
   "model_path": "models/object_detection_yolox_2022nov_int8.onnx",

@@ -1,3 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+
 import numpy as np
 import pytest
 
@@ -20,6 +24,26 @@ class FakeNet:
         self.input = input_blob
 
     def forward(self):
+        return self.output
+
+
+class ConcurrentFakeNet(FakeNet):
+    def __init__(self):
+        super().__init__()
+        self.active_forwards = 0
+        self.max_active_forwards = 0
+        self.guard = threading.Lock()
+
+    def forward(self):
+        with self.guard:
+            self.active_forwards += 1
+            self.max_active_forwards = max(
+                self.max_active_forwards,
+                self.active_forwards,
+            )
+        time.sleep(0.02)
+        with self.guard:
+            self.active_forwards -= 1
         return self.output
 
 
@@ -63,3 +87,26 @@ def test_yolox_preprocesses_frame_as_rgb_without_normalizing(tmp_path, monkeypat
     detector.detect(frame, 0.0)
 
     assert tuple(net.input[0, :, 0, 0]) == (255.0, 0.0, 0.0)
+
+
+def test_yolox_serializes_shared_network_inference(tmp_path, monkeypatch):
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"model")
+    net = ConcurrentFakeNet()
+    monkeypatch.setattr(
+        "haxdetector.object_detector.cv2.dnn.readNetFromONNX",
+        lambda _path: net,
+    )
+    detector = YoloXDetector(model_path)
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = tuple(
+            executor.map(
+                lambda timestamp: detector.detect(frame, timestamp),
+                (1.0, 2.0),
+            )
+        )
+
+    assert len(results) == 2
+    assert net.max_active_forwards == 1

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 import time
 from pathlib import Path
@@ -59,6 +60,8 @@ class DirectoryWatcher:
         ffprobe: str = "ffprobe",
         object_detector: YoloXDetector | None = None,
         object_sample_fps: float = 2.0,
+        max_workers: int = 2,
+        include_snapshot: bool = False,
     ):
         if isinstance(input_roots, (str, Path)):
             input_roots = (Path(input_roots),)
@@ -88,6 +91,12 @@ class DirectoryWatcher:
                 )
         if poll_seconds <= 0:
             raise ValueError("poll_seconds must be greater than zero")
+        if (
+            isinstance(max_workers, bool)
+            or not isinstance(max_workers, int)
+            or max_workers < 1
+        ):
+            raise ValueError("max_workers must be at least one")
         self.state = state
         self.detector_config = detector_config
         self.motion_webhook_url = motion_webhook_url
@@ -100,6 +109,46 @@ class DirectoryWatcher:
         self.ffprobe = ffprobe
         self.object_detector = object_detector
         self.object_sample_fps = object_sample_fps
+        self.max_workers = max_workers
+        self.include_snapshot = include_snapshot
+
+    def _process_candidate(
+        self,
+        input_root: Path,
+        source: Path,
+        force_ready: bool,
+    ) -> None:
+        logger.info("Processing video %s", source)
+        if force_ready:
+            probe_video(source, self.ffprobe)
+
+        process_video(
+            input_root,
+            self.motion_root / input_root.name,
+            source,
+            self.detector_config,
+            self.motion_webhook_url,
+            self.no_motion_webhook_url,
+            self.pre_roll_seconds,
+            self.post_roll_seconds,
+            self.ffmpeg,
+            self.ffprobe,
+            self.object_detector,
+            self.object_sample_fps,
+            self.include_snapshot,
+        )
+
+    def _mark_failed(
+        self,
+        source: Path,
+        fingerprint: str | None,
+        error: Exception,
+    ) -> None:
+        try:
+            if fingerprint is not None and source.exists():
+                self.state.mark_failed(source, fingerprint, str(error))
+        except OSError:
+            logger.warning("Source disappeared while being processed: %s", source)
 
     def scan_once(self, force_ready: bool = False) -> int:
         candidates = [
@@ -111,45 +160,43 @@ class DirectoryWatcher:
         existing = {source for _root, source in candidates}
         self.stability.forget_missing(existing)
         completed_count = 0
-        for input_root, source in sorted(candidates, key=lambda item: item[1]):
-            fingerprint = None
-            try:
-                fingerprint = self.state.fingerprint(source)
-                if self.state.is_complete(source, fingerprint):
-                    self.stability._seen.pop(source, None)
-                    continue
-                if not self.state.should_retry(source, fingerprint):
-                    continue
-                if not force_ready and not self.stability.observe(source):
-                    continue
-                self.state.mark_processing(source, fingerprint)
-                logger.info("Processing video %s", source)
-                if force_ready:
-                    probe_video(source, self.ffprobe)
-
-                process_video(
-                    input_root,
-                    self.motion_root / input_root.name,
-                    source,
-                    self.detector_config,
-                    self.motion_webhook_url,
-                    self.no_motion_webhook_url,
-                    self.pre_roll_seconds,
-                    self.post_roll_seconds,
-                    self.ffmpeg,
-                    self.ffprobe,
-                    self.object_detector,
-                    self.object_sample_fps,
-                )
-                self.state.mark_complete(source, fingerprint)
-                completed_count += 1
-            except Exception as error:
-                logger.exception("Failed to process %s: %s", source, error)
+        with ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="haxdetector",
+        ) as executor:
+            futures = {}
+            for input_root, source in sorted(candidates, key=lambda item: item[1]):
+                fingerprint = None
                 try:
-                    if fingerprint is not None and source.exists():
-                        self.state.mark_failed(source, fingerprint, str(error))
-                except OSError:
-                    logger.warning("Source disappeared while being processed: %s", source)
+                    fingerprint = self.state.fingerprint(source)
+                    if self.state.is_complete(source, fingerprint):
+                        self.stability._seen.pop(source, None)
+                        continue
+                    if not self.state.should_retry(source, fingerprint):
+                        continue
+                    if not force_ready and not self.stability.observe(source):
+                        continue
+                    self.state.mark_processing(source, fingerprint)
+                    future = executor.submit(
+                        self._process_candidate,
+                        input_root,
+                        source,
+                        force_ready,
+                    )
+                    futures[future] = (source, fingerprint)
+                except Exception as error:
+                    logger.exception("Failed to process %s: %s", source, error)
+                    self._mark_failed(source, fingerprint, error)
+
+            for future in as_completed(futures):
+                source, fingerprint = futures[future]
+                try:
+                    future.result()
+                    self.state.mark_complete(source, fingerprint)
+                    completed_count += 1
+                except Exception as error:
+                    logger.exception("Failed to process %s: %s", source, error)
+                    self._mark_failed(source, fingerprint, error)
         return completed_count
 
     def run_forever(self, stop_event: Event | None = None) -> None:

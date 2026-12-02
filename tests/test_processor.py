@@ -89,10 +89,11 @@ def test_motion_clip_includes_object_details_and_keeps_source(tmp_path, monkeypa
         destination.write_bytes(b"motion clip")
 
     monkeypatch.setattr(processor, "extract_clip", fake_extract)
+    snapshots = []
     monkeypatch.setattr(
         processor,
         "detection_snapshot",
-        lambda *_args: b"jpeg snapshot",
+        lambda *args: snapshots.append(args) or b"jpeg snapshot",
     )
     monkeypatch.setattr(
         processor,
@@ -121,6 +122,20 @@ def test_motion_clip_includes_object_details_and_keeps_source(tmp_path, monkeypa
     assert fields["Detected types"] == "person (91%)"
     assert "person at +65.0s: (120,80)-(240,300), 91%" in fields["Bounding boxes"]
     assert extracted[0][3][0].label == "person"
-    assert sent[0][1]["image_attachment"] == b"jpeg snapshot"
+    assert sent[0][1]["image_attachment"] is None
+    assert snapshots == []
     assert "% used" in fields["Disk usage"]
+
+    processor.process_video(
+        source_root,
+        motion_root,
+        source,
+        DetectorConfig(),
+        "https://example.test/motion",
+        "https://example.test/no-motion",
+        include_snapshot=True,
+    )
+
+    assert sent[1][1]["image_attachment"] == b"jpeg snapshot"
+    assert len(snapshots) == 1
 

@@ -1,5 +1,6 @@
 import logging
 from pathlib import Path
+from threading import Barrier
 
 from haxdetector.models import DetectorConfig
 from haxdetector.state import StateStore
@@ -124,11 +125,19 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
     motion_root = input_parent / "Motion"
     state = StateStore(tmp_path / "state.sqlite3")
     calls = []
+    start_together = Barrier(2)
+
     monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
+
+    def fake_process(*args):
+        start_together.wait(timeout=3)
+        calls.append(args)
+        return ()
+
     monkeypatch.setattr(
         watcher_module,
         "process_video",
-        lambda *args: calls.append(args) or (),
+        fake_process,
     )
     watcher = DirectoryWatcher(
         (front_door, garage),

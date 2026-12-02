@@ -32,6 +32,7 @@ def process_video(
     ffprobe: str = "ffprobe",
     object_detector: YoloXDetector | None = None,
     object_sample_fps: float = 2.0,
+    include_snapshot: bool = False,
 ) -> tuple[Path, ...]:
     if object_sample_fps <= 0:
         raise ValueError("object_sample_fps must be greater than zero")
@@ -141,7 +142,7 @@ def process_video(
             )[:3]
         ) or "No object box"
         image_attachment = None
-        if event_detections:
+        if include_snapshot and event_detections:
             best_detection = max(
                 event_detections,
                 key=lambda detection: detection.confidence,
