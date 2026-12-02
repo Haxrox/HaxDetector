@@ -55,9 +55,9 @@ Command-line values take precedence over JSON settings. Repeat `--input-dir` to 
 
 ```bash
 bash run.sh \
-  --input-dir "/mnt/main_lv/Arlo/Arlo2 - Entrance" \
-  --input-dir "/mnt/main_lv/Arlo/Essential Spotlight - Garage" \
-  --motion-dir /mnt/main_lv/Arlo/Motion \
+  --input-dir "<path/to/dir1>" \
+  --input-dir "<path/to/dir2>" \
+  --motion-dir "<path/to/motion-dir>" \
   --once
 ```
 
