@@ -57,8 +57,8 @@ def process_video(
                 ("Input", input_name, True),
                 ("Video", relative.name, False),
                 ("Input clip", str(source.resolve()), False),
-                ("Video date", source_start.date().isoformat(), True),
-                ("Source recording start", source_start.isoformat(), False),
+                ("Video date", f"<t:{int(source_start.timestamp())}:D>", True),
+                ("Source recording start", f"<t:{int(source_start.timestamp())}:F>", False),
                 (
                     "Maximum motion score",
                     f"{analysis.max_motion_score:.5f}",
@@ -83,6 +83,7 @@ def process_video(
 
     for index, window in enumerate(windows, start=1):
         event_time = source_start + timedelta(seconds=window.event_start_seconds)
+        event_end_time = source_start + timedelta(seconds=window.event_end_seconds)
         stamp = format_event_timestamp(event_time)
         destination = output_dir / (
             f"{source.stem}__motion-{stamp}-{index:02d}.mp4"
@@ -165,7 +166,8 @@ def process_video(
             [
                 ("Input", input_name, True),
                 ("Input clip", str(source.resolve()), False),
-                ("Event start", event_time.isoformat(), False),
+                ("Event start", f"<t:{int(event_time.timestamp())}:F>", False),
+                ("Event end", f"<t:{int(event_end_time.timestamp())}:F>", False),
                 ("Motion score", f"{window.peak_score:.5f}", True),
                 ("Motion threshold", f"{detector_config.motion_threshold:.5f}", True),
                 ("Detected types", object_summary, False),

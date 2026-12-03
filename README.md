@@ -65,7 +65,7 @@ bash run.sh \
   --once
 ```
 
-HaxDetector sends one Discord embed per motion clip, with input name and full input/output clip paths, event/source timestamp, motion score and threshold, recognized object types and confidence, bounding-box coordinates, and disk usage for the filesystem containing `motion_dir`, shown as both percent used and `used / total` in human-readable units. No-motion embeds also include the full input clip path. Motion alerts ping only the configured user ID, when set. Annotated image attachments are enabled by default when an object box is available.
+HaxDetector sends one Discord embed per motion clip, with input name and full input/output clip paths, event start/end and source timestamps rendered with Discord's localized date/time formatting, motion score and threshold, recognized object types and confidence, bounding-box coordinates, and disk usage for the filesystem containing `motion_dir`, shown as both percent used and `used / total` in human-readable units. No-motion embeds also include the full input clip path. Motion alerts ping only the configured user ID, when set. Annotated image attachments are enabled by default when an object box is available.
 
 Webhook failures log the HTTP status, response body, and safe diagnostic headers (`Server`, `CF-Ray`, and `Content-Type`) to help diagnose rejected sends; the webhook URL is not logged.
 
