@@ -1,5 +1,5 @@
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from haxdetector.analysis import analyze_video, merge_padded_windows
@@ -13,6 +13,10 @@ from haxdetector.object_detector import YoloXDetector, detection_snapshot
 from haxdetector.webhook import disk_usage_value, send_embed
 
 logger = logging.getLogger(__name__)
+
+
+def _format_embed_timestamp(value: datetime) -> str:
+    return value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def process_video(
@@ -36,6 +40,7 @@ def process_video(
         raise ValueError("object_sample_fps must be greater than zero")
     relative = source.resolve().relative_to(source_root.resolve())
     input_name = source_root.name
+    input_clip_path = Path(input_name) / relative
     webhook_url = input_webhook_url or default_webhook_url
     source_start = source_start_time(source)
     analysis = analyze_video(
@@ -54,11 +59,9 @@ def process_video(
             webhook_url,
             "No motion detected",
             [
-                ("Input", input_name, True),
-                ("Video", relative.name, False),
-                ("Input clip", str(source.resolve()), False),
-                ("Video date", f"<t:{int(source_start.timestamp())}:D>", True),
-                ("Source recording start", f"<t:{int(source_start.timestamp())}:F>", False),
+                ("Input clip", str(input_clip_path), False),
+                ("Video date", source_start.strftime("%Y-%m-%d"), True),
+                ("Source recording start", _format_embed_timestamp(source_start), False),
                 (
                     "Maximum motion score",
                     f"{analysis.max_motion_score:.5f}",
@@ -106,6 +109,7 @@ def process_video(
                 1.0 / object_sample_fps,
             )
         output_paths.append(destination)
+        output_clip_path = destination.relative_to(motion_root.parent)
 
         event_detections = tuple(
             detection
@@ -164,16 +168,15 @@ def process_video(
             webhook_url,
             "Motion detected",
             [
-                ("Input", input_name, True),
-                ("Input clip", str(source.resolve()), False),
-                ("Event start", f"<t:{int(event_time.timestamp())}:F>", False),
-                ("Event end", f"<t:{int(event_end_time.timestamp())}:F>", False),
+                ("Input clip", str(input_clip_path), False),
+                ("Event start", _format_embed_timestamp(event_time), False),
+                ("Event end", _format_embed_timestamp(event_end_time), False),
                 ("Motion score", f"{window.peak_score:.5f}", True),
                 ("Motion threshold", f"{detector_config.motion_threshold:.5f}", True),
                 ("Detected types", object_summary, False),
                 ("Bounding boxes", box_summary, False),
                 ("Merged events", str(window.event_count), True),
-                ("Clip", str(destination.resolve()), False),
+                ("Output clip", str(output_clip_path), False),
                 ("Clip coverage", note, False),
                 ("Disk usage", disk_usage_value(motion_root), False),
             ],
