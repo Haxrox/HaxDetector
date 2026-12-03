@@ -13,16 +13,28 @@ from haxdetector.cli import (
 )
 
 
-def test_config_loads_a_list_of_input_directories(tmp_path):
+def test_config_loads_input_directory_metadata(tmp_path):
     config_path = tmp_path / "config.json"
     config_path.write_text(
         json.dumps(
             {
-                "input_dirs": ["/cameras/Front Door", "/cameras/Garage"],
+                "input_dirs": [
+                    {
+                        "dir": "/inputs/Source One",
+                        "webhook": "https://example.test/source-one",
+                        "motion_threshold": 0.012,
+                    },
+                    {
+                        "dir": "/inputs/Source Two",
+                        "object_confidence_threshold": 0.87,
+                    },
+                ],
                 "max_workers": 2,
                 "include_snapshot": False,
-                "motion_webhook_url": "https://example.test/motion",
-                "no_motion_webhook_url": "https://example.test/no-motion",
+                "motion_threshold": 0.01,
+                "object_confidence_threshold": 0.9,
+                "default_webhook_url": "https://example.test/default",
+                "discord_user_id": "123456789012345678",
             }
         ),
         encoding="utf-8",
@@ -30,9 +42,84 @@ def test_config_loads_a_list_of_input_directories(tmp_path):
 
     config = load_config(config_path)
 
-    assert config["input_dirs"] == ["/cameras/Front Door", "/cameras/Garage"]
+    assert config["input_dirs"][0] == {
+        "dir": "/inputs/Source One",
+        "webhook": "https://example.test/source-one",
+        "motion_threshold": 0.012,
+    }
+    assert config["input_dirs"][1] == {
+        "dir": "/inputs/Source Two",
+        "object_confidence_threshold": 0.87,
+    }
     assert config["max_workers"] == 2
     assert not config["include_snapshot"]
+    assert config["motion_threshold"] == 0.01
+    assert config["object_confidence_threshold"] == 0.9
+    assert config["default_webhook_url"] == "https://example.test/default"
+    assert config["discord_user_id"] == "123456789012345678"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("motion_threshold", True, "motion_threshold must be a number"),
+        ("motion_threshold", 0, "motion_threshold must be greater than 0"),
+        ("motion_threshold", 1.1, "motion_threshold must be greater than 0"),
+        (
+            "object_confidence_threshold",
+            "0.9",
+            "object_confidence_threshold must be a number",
+        ),
+        (
+            "object_confidence_threshold",
+            1.0,
+            "object_confidence_threshold must be greater than 0",
+        ),
+    ],
+)
+def test_config_rejects_invalid_detection_thresholds(
+    tmp_path, key, value, message
+):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({key: value}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_config(config_path)
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ({"input_dirs": ["/inputs/source"]}, "input objects"),
+        ({"input_dirs": [{"webhook": "https://example.test/hook"}]}, ".dir"),
+        (
+            {"input_dirs": [{"dir": "/inputs/source", "other": 1}]},
+            "unsupported setting",
+        ),
+        (
+            {"input_dirs": [{"dir": "/inputs/source", "motion_threshold": 0}]},
+            "motion_threshold must be greater than 0",
+        ),
+        (
+            {
+                "input_dirs": [
+                    {"dir": "/inputs/source", "object_confidence_threshold": 1}
+                ]
+            },
+            "object_confidence_threshold must be greater than 0",
+        ),
+        ({"discord_user_id": "not-a-number"}, "discord_user_id must be"),
+        ({"discord_user_id": True}, "discord_user_id must be"),
+    ],
+)
+def test_config_rejects_invalid_input_settings_and_user_ids(
+    tmp_path, config, message
+):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_config(config_path)
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "2"])
@@ -63,9 +150,9 @@ def test_cli_input_dir_flags_build_an_override_list():
     overrides = parser.parse_args(
         [
             "--input-dir",
-            "/cli/Front Door",
+            "/cli/Source One",
             "--input-dir",
-            "/cli/Garage",
+            "/cli/Source Two",
             "--motion-dir",
             "/cli/Motion",
             "--max-workers",
@@ -79,7 +166,7 @@ def test_cli_input_dir_flags_build_an_override_list():
     assert defaults.motion_dir is None
     assert defaults.max_workers is None
     assert defaults.include_snapshot is None
-    assert overrides.input_dirs == [Path("/cli/Front Door"), Path("/cli/Garage")]
+    assert overrides.input_dirs == [Path("/cli/Source One"), Path("/cli/Source Two")]
     assert overrides.motion_dir == Path("/cli/Motion")
     assert overrides.max_workers == 3
     assert overrides.include_snapshot
@@ -87,25 +174,35 @@ def test_cli_input_dir_flags_build_an_override_list():
 
 
 def test_default_motion_dir_uses_shared_parent():
-    parent = Path("/recordings/Arlo")
+    parent = Path("/recordings")
 
     assert _default_motion_dir(
-        (parent / "Front Door", parent / "Garage")
+        (parent / "Source One", parent / "Source Two")
     ) == parent / "Motion"
 
 
 def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypatch):
-    front_door = tmp_path / "Front Door"
-    garage = tmp_path / "Garage"
-    front_door.mkdir()
-    garage.mkdir()
+    source_one = tmp_path / "Source One"
+    source_two = tmp_path / "Source Two"
+    source_one.mkdir()
+    source_two.mkdir()
     config_path = tmp_path / "config.json"
     config_path.write_text(
         json.dumps(
             {
-                "input_dirs": ["Front Door", "Garage"],
-                "motion_webhook_url": "https://example.test/motion",
-                "no_motion_webhook_url": "https://example.test/no-motion",
+                "input_dirs": [
+                    {
+                        "dir": "Source One",
+                        "webhook": "https://example.test/source-one",
+                        "motion_threshold": 0.04,
+                        "object_confidence_threshold": 0.99,
+                    },
+                    {"dir": "Source Two"},
+                ],
+                "motion_threshold": 0.012,
+                "object_confidence_threshold": 0.87,
+                "default_webhook_url": "https://example.test/default",
+                "discord_user_id": "123456789012345678",
             }
         ),
         encoding="utf-8",
@@ -124,6 +221,8 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
             captured["args"] = args
             captured["max_workers"] = kwargs["max_workers"]
             captured["include_snapshot"] = kwargs["include_snapshot"]
+            captured["detector_config"] = args[3]
+            captured["discord_user_id"] = kwargs["discord_user_id"]
 
         def scan_once(self, force_ready):
             captured["force_ready"] = force_ready
@@ -133,13 +232,37 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
     monkeypatch.setattr(cli, "configure_logging", lambda *_args: None)
 
     assert cli.main(["--config", str(config_path), "--motion-only", "--once"]) == 0
-    assert captured["args"][0] == (front_door, garage)
+    assert tuple(item.path for item in captured["args"][0]) == (
+        source_one,
+        source_two,
+    )
+    assert captured["args"][0][0].webhook_url == "https://example.test/source-one"
+    assert captured["args"][0][0].motion_threshold == 0.04
+    assert captured["args"][0][0].object_confidence_threshold == 0.99
     assert captured["args"][1] == tmp_path / "Motion"
     assert captured["max_workers"] is None
-    assert not captured["include_snapshot"]
+    assert captured["include_snapshot"]
+    assert captured["detector_config"].motion_threshold == 0.012
+    assert captured["discord_user_id"] == "123456789012345678"
     assert captured["force_ready"]
 
-    cli_input = tmp_path / "CLI Camera"
+    assert cli.main(
+        [
+            "--config",
+            str(config_path),
+            "--motion-threshold",
+            "0.02",
+            "--object-confidence-threshold",
+            "0.95",
+            "--motion-only",
+            "--once",
+        ]
+    ) == 0
+    assert captured["args"][0][0].motion_threshold is None
+    assert captured["args"][0][0].object_confidence_threshold is None
+    assert captured["detector_config"].motion_threshold == 0.02
+
+    cli_input = tmp_path / "CLI Input"
     cli_motion = tmp_path / "Custom Motion"
     assert cli.main(
         [
@@ -152,14 +275,169 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
             "--max-workers",
             "4",
             "--include-snapshot",
+            "--motion-threshold",
+            "0.02",
+            "--object-confidence-threshold",
+            "0.95",
             "--motion-only",
             "--once",
         ]
     ) == 0
-    assert captured["args"][0] == (cli_input,)
+    assert tuple(item.path for item in captured["args"][0]) == (cli_input,)
+    assert captured["args"][0][0].webhook_url is None
     assert captured["args"][1] == cli_motion
     assert captured["max_workers"] == 4
     assert captured["include_snapshot"]
+
+
+def test_main_uses_legacy_motion_webhook_as_shared_default(tmp_path, monkeypatch):
+    input_dir = tmp_path / "Input"
+    input_dir.mkdir()
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "input_dirs": [{"dir": "Input"}],
+                "motion_webhook_url": "https://example.test/legacy-motion",
+                "no_motion_webhook_url": "https://example.test/legacy-no-motion",
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = {}
+
+    class FakeState:
+        def __init__(self, _path):
+            pass
+
+        def close(self):
+            pass
+
+    class FakeWatcher:
+        def __init__(self, *args, **_kwargs):
+            captured["default_webhook_url"] = args[4]
+
+        def scan_once(self, force_ready):
+            pass
+
+    monkeypatch.setattr(cli, "StateStore", FakeState)
+    monkeypatch.setattr(cli, "DirectoryWatcher", FakeWatcher)
+    monkeypatch.setattr(cli, "configure_logging", lambda *_args: None)
+
+    assert cli.main(["--config", str(config_path), "--motion-only", "--once"]) == 0
+    assert captured["default_webhook_url"] == "https://example.test/legacy-motion"
+
+
+def test_main_allows_per_input_webhooks_without_a_default(tmp_path, monkeypatch):
+    input_dir = tmp_path / "Input"
+    input_dir.mkdir()
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "input_dirs": [
+                    {"dir": "Input", "webhook": "https://example.test/input"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = {}
+
+    class FakeState:
+        def __init__(self, _path):
+            pass
+
+        def close(self):
+            pass
+
+    class FakeWatcher:
+        def __init__(self, *args, **_kwargs):
+            captured["inputs"] = args[0]
+            captured["default_webhook_url"] = args[4]
+
+        def scan_once(self, force_ready):
+            pass
+
+    monkeypatch.setattr(cli, "StateStore", FakeState)
+    monkeypatch.setattr(cli, "DirectoryWatcher", FakeWatcher)
+    monkeypatch.setattr(cli, "configure_logging", lambda *_args: None)
+
+    assert cli.main(["--config", str(config_path), "--motion-only", "--once"]) == 0
+    assert captured["inputs"][0].webhook_url == "https://example.test/input"
+    assert captured["default_webhook_url"] == ""
+
+
+def test_detection_thresholds_load_from_json_and_cli_overrides_them(
+    tmp_path, monkeypatch
+):
+    input_dir = tmp_path / "Input"
+    input_dir.mkdir()
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"test model")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "input_dirs": [{"dir": "Input"}],
+                "model_path": "model.onnx",
+                "motion_threshold": 0.012,
+                "object_confidence_threshold": 0.87,
+                "default_webhook_url": "https://example.test/default",
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = {}
+
+    class FakeState:
+        def __init__(self, _path):
+            pass
+
+        def close(self):
+            pass
+
+    class FakeDetector:
+        def __init__(self, _model_path, confidence_threshold, _nms_threshold):
+            captured["object_confidence_threshold"] = confidence_threshold
+
+    class FakeWatcher:
+        def __init__(self, *args, **kwargs):
+            captured["detector_config"] = args[3]
+
+        def scan_once(self, force_ready):
+            pass
+
+    monkeypatch.setattr(cli, "StateStore", FakeState)
+    monkeypatch.setattr(cli, "YoloXDetector", FakeDetector)
+    monkeypatch.setattr(cli, "DirectoryWatcher", FakeWatcher)
+    monkeypatch.setattr(cli, "configure_logging", lambda *_args: None)
+
+    assert cli.main(["--config", str(config_path), "--once"]) == 0
+    assert captured["detector_config"].motion_threshold == 0.012
+    assert captured["object_confidence_threshold"] == 0.87
+
+    assert cli.main(
+        [
+            "--config",
+            str(config_path),
+            "--motion-threshold",
+            "0.02",
+            "--object-confidence-threshold",
+            "0.95",
+            "--once",
+        ]
+    ) == 0
+    assert captured["detector_config"].motion_threshold == 0.02
+    assert captured["object_confidence_threshold"] == 0.95
+
+    config_data = json.loads(config_path.read_text(encoding="utf-8"))
+    del config_data["motion_threshold"]
+    del config_data["object_confidence_threshold"]
+    config_path.write_text(json.dumps(config_data), encoding="utf-8")
+    assert cli.main(["--config", str(config_path), "--once"]) == 0
+    assert captured["detector_config"].motion_threshold == 0.003
+    assert captured["object_confidence_threshold"] == 0.9
 
 
 def test_logging_creates_latest_symlink_and_daily_rotation(tmp_path):

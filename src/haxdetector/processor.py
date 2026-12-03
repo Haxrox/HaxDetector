@@ -15,29 +15,28 @@ from haxdetector.webhook import disk_usage_value, send_embed
 logger = logging.getLogger(__name__)
 
 
-def _camera_name(source_root: Path, relative_path: Path) -> str:
-    return relative_path.parts[0] if len(relative_path.parts) > 2 else source_root.name
-
-
 def process_video(
     source_root: Path,
     motion_root: Path,
     source: Path,
     detector_config: DetectorConfig,
-    motion_webhook_url: str,
-    no_motion_webhook_url: str,
+    default_webhook_url: str,
     pre_roll_seconds: float = 60.0,
     post_roll_seconds: float = 60.0,
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
     object_detector: YoloXDetector | None = None,
     object_sample_fps: float = 2.0,
-    include_snapshot: bool = False,
+    include_snapshot: bool = True,
+    discord_user_id: str | None = None,
+    input_webhook_url: str | None = None,
+    object_confidence_threshold: float | None = None,
 ) -> tuple[Path, ...]:
     if object_sample_fps <= 0:
         raise ValueError("object_sample_fps must be greater than zero")
     relative = source.resolve().relative_to(source_root.resolve())
-    camera = _camera_name(source_root, relative)
+    input_name = source_root.name
+    webhook_url = input_webhook_url or default_webhook_url
     source_start = source_start_time(source)
     analysis = analyze_video(
         source,
@@ -45,16 +44,17 @@ def process_video(
         ffprobe,
         object_detector,
         object_sample_fps,
+        object_confidence_threshold,
     )
     motion_root.mkdir(parents=True, exist_ok=True)
     usage = disk_usage_value(motion_root)
 
     if not analysis.events:
         send_embed(
-            no_motion_webhook_url,
+            webhook_url,
             "No motion detected",
             [
-                ("Camera", camera, True),
+                ("Input", input_name, True),
                 ("Video", relative.name, False),
                 ("Video date", source_start.date().isoformat(), True),
                 ("Source recording start", source_start.isoformat(), False),
@@ -127,27 +127,30 @@ def process_video(
                     reverse=True,
                 )
             )
-            or "Unclassified motion (no known object met the threshold)"
+            or "Unclassified motion (no object detected)"
         )
-        box_summary = "; ".join(
-            (
-                f"{detection.label} at +{detection.timestamp_seconds - window.clip_start_seconds:.1f}s: "
-                f"({detection.x1},{detection.y1})-({detection.x2},{detection.y2}), "
-                f"{detection.confidence:.0%}"
+        box_summary = (
+            "; ".join(
+                (
+                    f"{detection.label} at +{detection.timestamp_seconds - window.clip_start_seconds:.1f}s: "
+                    f"({detection.x1},{detection.y1})-({detection.x2},{detection.y2}), "
+                    f"{detection.confidence:.0%}"
+                )
+                for detection in sorted(
+                    event_detections,
+                    key=lambda item: item.confidence,
+                    reverse=True,
+                )[:3]
             )
-            for detection in sorted(
-                event_detections,
-                key=lambda item: item.confidence,
-                reverse=True,
-            )[:3]
-        ) or "No object box"
+            or "No object box"
+        )
         image_attachment = None
         if include_snapshot and event_detections:
-            best_detection = max(
+            first_detection = min(
                 event_detections,
-                key=lambda detection: detection.confidence,
+                key=lambda detection: detection.timestamp_seconds,
             )
-            image_attachment = detection_snapshot(source, best_detection)
+            image_attachment = detection_snapshot(source, first_detection)
 
         padding_note = []
         if window.missing_pre_roll:
@@ -156,10 +159,10 @@ def process_video(
             padding_note.append("post-roll is shorter than requested")
         note = "; ".join(padding_note) if padding_note else "Full event padding available"
         send_embed(
-            motion_webhook_url,
+            webhook_url,
             "Motion detected",
             [
-                ("Camera", camera, True),
+                ("Input", input_name, True),
                 ("Event start", event_time.isoformat(), False),
                 ("Motion score", f"{window.peak_score:.5f}", True),
                 ("Motion threshold", f"{detector_config.motion_threshold:.5f}", True),
@@ -172,6 +175,7 @@ def process_video(
             ],
             color=0xED4245,
             image_attachment=image_attachment,
+            mention_user_id=discord_user_id,
         )
     logger.info("Wrote %d motion clip(s) for %s", len(output_paths), source)
     return tuple(output_paths)

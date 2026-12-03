@@ -14,10 +14,6 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "config.json"
-WEBHOOK_KEYS = {
-    "motion": "motion_webhook_url",
-    "no-motion": "no_motion_webhook_url",
-}
 DISPLAY_HEADERS = ("server", "cf-ray", "content-type", "retry-after")
 MAX_BODY_CHARS = 2048
 
@@ -29,9 +25,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     parser.add_argument(
         "--target",
-        choices=("motion", "no-motion", "both"),
-        default="motion",
-        help="Which configured webhook to test (default: motion).",
+        choices=("default", "motion", "no-motion", "both"),
+        default="default",
+        help="Test the default webhook or every distinct configured webhook.",
+    )
+    parser.add_argument(
+        "--input-dir",
+        help="Test this input directory's webhook, falling back to the default if unset.",
     )
     parser.add_argument(
         "--client",
@@ -73,6 +73,75 @@ def load_config(path: Path) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError(f"Config file must contain a JSON object: {path}")
     return config
+
+
+def resolve_targets(
+    config: dict[str, Any],
+    target: str,
+    input_dir: str | None = None,
+) -> list[tuple[str, str]]:
+    default_url_value = (
+        config.get("default_webhook_url")
+        or config.get("motion_webhook_url")
+        or config.get("no_motion_webhook_url")
+    )
+    default_url = (
+        validate_webhook_url(default_url_value, "default_webhook_url")
+        if default_url_value is not None
+        else None
+    )
+    input_configs = config.get("input_dirs", [])
+    if not isinstance(input_configs, list) or any(
+        not isinstance(item, dict) for item in input_configs
+    ):
+        raise ValueError("input_dirs must be a list of input objects")
+
+    if input_dir is not None:
+        selected = next(
+            (item for item in input_configs if item.get("dir") == input_dir),
+            None,
+        )
+        if selected is None:
+            raise ValueError(f"No configured input directory matches {input_dir!r}.")
+        url = selected.get("webhook") or default_url
+        if url is None:
+            raise ValueError(
+                f"Input {input_dir!r} has no webhook and no default_webhook_url."
+            )
+        return [
+            (
+                f"input {input_dir}",
+                validate_webhook_url(url, f"input_dirs.{input_dir}.webhook"),
+            )
+        ]
+
+    if target in {"default", "motion", "no-motion"}:
+        if default_url is None:
+            raise ValueError("Configuration must contain default_webhook_url.")
+        return [(target, default_url)]
+
+    targets = []
+    seen_urls = set()
+    if default_url is not None:
+        targets.append(("default", default_url))
+        seen_urls.add(default_url)
+    for item in input_configs:
+        input_name = item.get("dir")
+        input_url = item.get("webhook") or default_url
+        if not isinstance(input_name, str) or not input_name:
+            raise ValueError("Every input_dirs entry must have a non-empty dir.")
+        if input_url is None:
+            raise ValueError(
+                f"Input {input_name!r} has no webhook and no default_webhook_url."
+            )
+        validated_url = validate_webhook_url(
+            input_url,
+            f"input_dirs.{input_name}.webhook",
+        )
+        if validated_url not in seen_urls:
+            targets.append((f"input {input_name}", validated_url))
+            seen_urls.add(validated_url)
+    return targets
 
 
 def _redact(value: str, webhook_url: str) -> str:
@@ -233,17 +302,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = load_config(args.config)
-        selected_targets = (
-            tuple(WEBHOOK_KEYS)
-            if args.target == "both"
-            else (args.target,)
-        )
-        webhooks = {
-            target: validate_webhook_url(
-                config.get(WEBHOOK_KEYS[target]), WEBHOOK_KEYS[target]
-            )
-            for target in selected_targets
-        }
+        targets = resolve_targets(config, args.target, args.input_dir)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
@@ -266,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
 
     clients = ("urllib", "discord-py") if args.client == "both" else (args.client,)
     failures = 0
-    for target, webhook_url in webhooks.items():
+    for target, webhook_url in targets:
         for client in clients:
             if client == "urllib":
                 succeeded = send_with_urllib(webhook_url, target, args.timeout)

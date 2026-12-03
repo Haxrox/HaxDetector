@@ -32,6 +32,7 @@ def send_embed(
     color: int,
     image_attachment: bytes | None = None,
     timeout: float = 10.0,
+    mention_user_id: str | None = None,
 ) -> None:
     embed = {
         "title": title,
@@ -41,7 +42,15 @@ def send_embed(
             for name, value, inline in fields
         ],
     }
-    payload = {"embeds": [embed]}
+    payload = {
+        "embeds": [embed],
+        "allowed_mentions": {
+            "parse": [],
+            "users": [mention_user_id] if mention_user_id else [],
+        },
+    }
+    if mention_user_id:
+        payload["content"] = f"<@{mention_user_id}>"
     if image_attachment is None:
         data = json.dumps(payload).encode("utf-8")
         content_type = "application/json"
@@ -90,8 +99,18 @@ def send_embed(
             response_body = error.read(2048).decode("utf-8", errors="replace").strip()
         finally:
             error.close()
+        response_headers = {
+            str(name).lower(): value
+            for name, value in (error.headers.items() if error.headers else ())
+        }
+        diagnostic_headers = ", ".join(
+            f"{name}={response_headers[name]}"
+            for name in ("server", "cf-ray", "content-type")
+            if name in response_headers
+        )
+        header_details = f" ({diagnostic_headers})" if diagnostic_headers else ""
         details = f": {response_body}" if response_body else ""
         raise RuntimeError(
-            f"Discord webhook returned HTTP {error.code}{details}"
+            f"Discord webhook returned HTTP {error.code}{header_details}{details}"
         ) from error
 

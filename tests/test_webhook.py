@@ -51,8 +51,41 @@ def test_send_embed_posts_discord_embed(monkeypatch):
 
     assert captured["url"] == "https://discord.example/webhook"
     assert captured["user_agent"] == "HaxDetector/0.1.0"
+    assert captured["payload"]["allowed_mentions"] == {"parse": [], "users": []}
     assert captured["payload"]["embeds"][0]["title"] == "No motion detected"
     assert captured["payload"]["embeds"][0]["fields"][0]["name"] == "Disk usage"
+
+
+def test_send_embed_pings_only_configured_user(monkeypatch):
+    captured = {}
+
+    class Response:
+        status = 204
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def fake_urlopen(request, timeout):
+        captured["payload"] = json.loads(request.data)
+        return Response()
+
+    monkeypatch.setattr("haxdetector.webhook.urllib.request.urlopen", fake_urlopen)
+    send_embed(
+        "https://discord.example/webhook",
+        "Motion detected",
+        [("Input", "Source One", True)],
+        color=0xED4245,
+        mention_user_id="123456789012345678",
+    )
+
+    assert captured["payload"]["content"] == "<@123456789012345678>"
+    assert captured["payload"]["allowed_mentions"] == {
+        "parse": [],
+        "users": ["123456789012345678"],
+    }
 
 
 def test_send_embed_uploads_detection_snapshot(monkeypatch):
@@ -76,7 +109,7 @@ def test_send_embed_uploads_detection_snapshot(monkeypatch):
     send_embed(
         "https://discord.example/webhook",
         "Motion detected",
-        [("Camera", "Front Door", True)],
+        [("Input", "Source One", True)],
         color=0xED4245,
         image_attachment=b"fake-jpeg-data",
     )
@@ -97,7 +130,11 @@ def test_send_embed_reports_discord_error_body_without_webhook_url(
             webhook_url,
             403,
             "Forbidden",
-            {},
+            {
+                "Server": "cloudflare",
+                "CF-Ray": "abc123-YVR",
+                "Content-Type": "text/html; charset=utf-8",
+            },
             BytesIO(b'{"message":"Missing Access","code":50001}'),
         )
 
@@ -107,10 +144,13 @@ def test_send_embed_reports_discord_error_body_without_webhook_url(
         send_embed(
             webhook_url,
             "Motion detected",
-            [("Camera", "Front Door", True)],
+            [("Input", "Source One", True)],
             color=0xED4245,
         )
 
     assert "Missing Access" in str(error.value)
+    assert "HTTP 403" in str(error.value)
+    assert "cf-ray=abc123-YVR" in str(error.value)
+    assert "server=cloudflare" in str(error.value)
     assert "private-token" not in str(error.value)
 

@@ -8,6 +8,7 @@ from scripts import test_webhook
 
 
 WEBHOOK_URL = "https://discord.com/api/webhooks/123456/private-token"
+INPUT_WEBHOOK_URL = "https://discord.com/api/webhooks/789012/input-token"
 
 
 def test_validate_webhook_url_rejects_non_discord_host():
@@ -16,6 +17,40 @@ def test_validate_webhook_url_rejects_non_discord_host():
             "https://example.com/api/webhooks/123/token",
             "motion_webhook_url",
         )
+
+
+def test_resolve_targets_routes_input_webhooks_and_uses_default_fallback():
+    config = {
+        "default_webhook_url": WEBHOOK_URL,
+        "input_dirs": [
+            {"dir": "/inputs/source-one", "webhook": INPUT_WEBHOOK_URL},
+            {"dir": "/inputs/source-two"},
+        ],
+    }
+
+    assert test_webhook.resolve_targets(config, "default") == [
+        ("default", WEBHOOK_URL)
+    ]
+    assert test_webhook.resolve_targets(config, "default", "/inputs/source-one") == [
+        ("input /inputs/source-one", INPUT_WEBHOOK_URL)
+    ]
+    assert test_webhook.resolve_targets(config, "default", "/inputs/source-two") == [
+        ("input /inputs/source-two", WEBHOOK_URL)
+    ]
+    assert test_webhook.resolve_targets(config, "both") == [
+        ("default", WEBHOOK_URL),
+        ("input /inputs/source-one", INPUT_WEBHOOK_URL),
+    ]
+
+
+def test_resolve_targets_uses_legacy_motion_url_as_default():
+    assert test_webhook.resolve_targets(
+        {
+            "motion_webhook_url": WEBHOOK_URL,
+            "no_motion_webhook_url": INPUT_WEBHOOK_URL,
+        },
+        "no-motion",
+    ) == [("no-motion", WEBHOOK_URL)]
 
 
 def test_urllib_reports_cloudflare_details_without_exposing_token(

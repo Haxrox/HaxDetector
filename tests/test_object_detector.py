@@ -72,6 +72,21 @@ def test_yolox_returns_confident_person_box_in_source_coordinates(tmp_path, monk
     assert detection.frame_height == 640
 
 
+def test_yolox_uses_per_call_confidence_threshold(tmp_path, monkeypatch):
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"model")
+    net = FakeNet()
+    monkeypatch.setattr(
+        "haxdetector.object_detector.cv2.dnn.readNetFromONNX",
+        lambda _path: net,
+    )
+    detector = YoloXDetector(model_path, confidence_threshold=0.8)
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+
+    assert len(detector.detect(frame, 0.0, confidence_threshold=0.85)) == 1
+    assert detector.detect(frame, 0.0, confidence_threshold=0.95) == ()
+
+
 def test_yolox_preprocesses_frame_as_rgb_without_normalizing(tmp_path, monkeypatch):
     model_path = tmp_path / "model.onnx"
     model_path.write_bytes(b"model")

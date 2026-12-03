@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,14 @@ class DetectorConfig:
             raise ValueError("warmup_seconds cannot be negative")
         if self.resize_width < 1:
             raise ValueError("resize_width must be positive")
+
+
+@dataclass(frozen=True)
+class InputDirectory:
+    path: Path
+    webhook_url: str | None = None
+    motion_threshold: float | None = None
+    object_confidence_threshold: float | None = None
 
 
 @dataclass(frozen=True)

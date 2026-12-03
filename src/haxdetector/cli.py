@@ -7,7 +7,7 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-from haxdetector.models import DetectorConfig
+from haxdetector.models import DetectorConfig, InputDirectory
 from haxdetector.object_detector import YoloXDetector
 from haxdetector.state import StateStore
 from haxdetector.watcher import DirectoryWatcher
@@ -16,7 +16,7 @@ from haxdetector.watcher import DirectoryWatcher
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="haxdetector",
-        description="Watch completed HaxArlo videos and create motion clips.",
+        description="Watch video directories and create motion clips.",
     )
     parser.add_argument(
         "--config",
@@ -33,6 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--motion-dir", type=Path)
     parser.add_argument("--state-db", type=Path)
+    parser.add_argument("--default-webhook-url")
+    parser.add_argument("--discord-user-id")
+    # Legacy webhook flags remain accepted as default-webhook fallbacks.
     parser.add_argument("--motion-webhook-url")
     parser.add_argument(
         "--no-motion-webhook-url",
@@ -45,7 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--motion-only", action="store_true")
     parser.add_argument("--object-sample-fps", type=float, default=2.0)
-    parser.add_argument("--object-confidence-threshold", type=float, default=0.35)
+    parser.add_argument(
+        "--object-confidence-threshold",
+        type=float,
+        default=None,
+        help="Minimum YOLOX score for retaining an object detection",
+    )
     parser.add_argument("--object-nms-threshold", type=float, default=0.45)
     parser.add_argument(
         "--include-snapshot",
@@ -63,7 +71,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cap concurrent directory workers (default: one per input directory)",
     )
     parser.add_argument("--sample-fps", type=float, default=4.0)
-    parser.add_argument("--motion-threshold", type=float, default=0.003)
+    parser.add_argument(
+        "--motion-threshold",
+        type=float,
+        default=None,
+        help="Minimum foreground-area ratio that qualifies as motion",
+    )
     parser.add_argument("--min-component-ratio", type=float, default=0.0005)
     parser.add_argument("--min-motion-samples", type=int, default=2)
     parser.add_argument("--event-gap-seconds", type=float, default=2.0)
@@ -100,6 +113,10 @@ def load_config(path: Path) -> dict[str, Any]:
         "log_dir",
         "max_workers",
         "include_snapshot",
+        "motion_threshold",
+        "object_confidence_threshold",
+        "default_webhook_url",
+        "discord_user_id",
     }
     unknown_keys = set(config) - supported_keys
     if unknown_keys:
@@ -111,15 +128,88 @@ def load_config(path: Path) -> dict[str, Any]:
     if input_dirs is not None and (
         not isinstance(input_dirs, list)
         or not input_dirs
-        or any(not isinstance(item, str) or not item for item in input_dirs)
+        or any(not isinstance(item, dict) for item in input_dirs)
     ):
-        raise ValueError("input_dirs must be a non-empty list of directory paths")
-    for key in supported_keys - {"input_dirs", "max_workers", "include_snapshot"}:
+        raise ValueError("input_dirs must be a non-empty list of input objects")
+    allowed_input_keys = {
+        "dir",
+        "webhook",
+        "motion_threshold",
+        "object_confidence_threshold",
+    }
+    for index, input_config in enumerate(input_dirs or []):
+        unknown_input_keys = set(input_config) - allowed_input_keys
+        if unknown_input_keys:
+            raise ValueError(
+                f"input_dirs[{index}] has unsupported setting(s): "
+                + ", ".join(sorted(unknown_input_keys))
+            )
+        input_path = input_config.get("dir")
+        if not isinstance(input_path, str) or not input_path.strip():
+            raise ValueError(f"input_dirs[{index}].dir must be a non-empty path")
+        webhook = input_config.get("webhook")
+        if webhook is not None and (
+            not isinstance(webhook, str) or not webhook.strip()
+        ):
+            raise ValueError(
+                f"input_dirs[{index}].webhook must be a non-empty string or null"
+            )
+    numeric_keys = {"motion_threshold", "object_confidence_threshold"}
+    for key in supported_keys - {
+        "input_dirs",
+        "max_workers",
+        "include_snapshot",
+        "discord_user_id",
+    } - numeric_keys:
         value = config.get(key)
         if value is not None and (
             not isinstance(value, str) or not value
         ):
             raise ValueError(f"{key} must be a non-empty string or null")
+    for key in numeric_keys:
+        value = config.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+        ):
+            raise ValueError(f"{key} must be a number or null")
+    motion_threshold = config.get("motion_threshold")
+    if motion_threshold is not None and not 0 < motion_threshold <= 1:
+        raise ValueError("motion_threshold must be greater than 0 and at most 1")
+    object_confidence_threshold = config.get("object_confidence_threshold")
+    if (
+        object_confidence_threshold is not None
+        and not 0 < object_confidence_threshold < 1
+    ):
+        raise ValueError(
+            "object_confidence_threshold must be greater than 0 and less than 1"
+        )
+    for index, input_config in enumerate(input_dirs or []):
+        for key in numeric_keys:
+            value = input_config.get(key)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                raise ValueError(f"input_dirs[{index}].{key} must be a number or null")
+            if key == "motion_threshold" and value is not None and not 0 < value <= 1:
+                raise ValueError(
+                    f"input_dirs[{index}].motion_threshold must be greater than 0 "
+                    "and at most 1"
+                )
+            if (
+                key == "object_confidence_threshold"
+                and value is not None
+                and not 0 < value < 1
+            ):
+                raise ValueError(
+                    f"input_dirs[{index}].object_confidence_threshold must be "
+                    "greater than 0 and less than 1"
+                )
+    discord_user_id = config.get("discord_user_id")
+    if discord_user_id is not None and (
+        isinstance(discord_user_id, bool)
+        or not str(discord_user_id).isdigit()
+    ):
+        raise ValueError("discord_user_id must be a numeric Discord user ID or null")
     max_workers = config.get("max_workers")
     if max_workers is not None and (
         isinstance(max_workers, bool)
@@ -189,19 +279,56 @@ def configure_logging(log_dir: Path, log_level: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    motion_threshold_cli = args.motion_threshold
+    object_confidence_threshold_cli = args.object_confidence_threshold
     config_file = args.config.expanduser().resolve()
     try:
         config = load_config(config_file)
     except ValueError as error:
         parser.error(str(error))
 
+    if args.motion_threshold is None:
+        args.motion_threshold = config.get("motion_threshold")
+    if args.motion_threshold is None:
+        args.motion_threshold = 0.003
+    if args.object_confidence_threshold is None:
+        args.object_confidence_threshold = config.get("object_confidence_threshold")
+    if args.object_confidence_threshold is None:
+        args.object_confidence_threshold = 0.9
+    args.default_webhook_url = (
+        args.default_webhook_url
+        or config.get("default_webhook_url")
+        or args.motion_webhook_url
+        or config.get("motion_webhook_url")
+        or args.no_motion_webhook_url
+        or config.get("no_motion_webhook_url")
+    )
+    if args.discord_user_id is None:
+        args.discord_user_id = config.get("discord_user_id")
+
     if args.input_dirs is None:
-        args.input_dirs = tuple(
-            _config_path(value, config_file)
-            for value in (config.get("input_dirs") or [])
+        input_directories = tuple(
+            InputDirectory(
+                path=_config_path(item["dir"], config_file),
+                webhook_url=item.get("webhook"),
+                motion_threshold=(
+                    None
+                    if motion_threshold_cli is not None
+                    else item.get("motion_threshold")
+                ),
+                object_confidence_threshold=(
+                    None
+                    if object_confidence_threshold_cli is not None
+                    else item.get("object_confidence_threshold")
+                ),
+            )
+            for item in (config.get("input_dirs") or [])
         )
     else:
-        args.input_dirs = tuple(path.expanduser() for path in args.input_dirs)
+        input_directories = tuple(
+            InputDirectory(path=path.expanduser()) for path in args.input_dirs
+        )
+    args.input_dirs = tuple(item.path for item in input_directories)
 
     if not args.input_dirs:
         parser.error("provide at least one --input-dir or configure input_dirs")
@@ -236,27 +363,35 @@ def main(argv: list[str] | None = None) -> int:
     if args.motion_dir is not None:
         args.motion_dir = args.motion_dir.expanduser()
 
-    if args.motion_webhook_url is None:
-        args.motion_webhook_url = config.get("motion_webhook_url")
-    if args.no_motion_webhook_url is None:
-        args.no_motion_webhook_url = config.get("no_motion_webhook_url")
     if args.state_db is None:
         args.state_db = Path.home() / ".local" / "state" / "haxdetector" / "state.sqlite3"
 
-    if not args.motion_webhook_url or not args.no_motion_webhook_url:
+    if not args.default_webhook_url and any(
+        input_dir.webhook_url is None for input_dir in input_directories
+    ):
         parser.error(
-            "both motion and no-motion webhook URLs are required via flags or JSON config"
+            "configure default_webhook_url or set webhook on every input directory"
         )
+    if args.discord_user_id is not None:
+        args.discord_user_id = str(args.discord_user_id)
+        if not args.discord_user_id.isdigit():
+            parser.error("--discord-user-id must be a numeric Discord user ID")
     if args.poll_seconds <= 0:
         parser.error("--poll-seconds must be greater than zero")
     if args.object_sample_fps <= 0:
         parser.error("--object-sample-fps must be greater than zero")
+    if not 0 < args.motion_threshold <= 1:
+        parser.error("--motion-threshold must be greater than 0 and at most 1")
+    if not 0 < args.object_confidence_threshold < 1:
+        parser.error(
+            "--object-confidence-threshold must be greater than 0 and less than 1"
+        )
     if args.max_workers is None:
         args.max_workers = config.get("max_workers")
     if args.max_workers is not None and args.max_workers < 1:
         parser.error("--max-workers must be at least one")
     if args.include_snapshot is None:
-        args.include_snapshot = config.get("include_snapshot", False)
+        args.include_snapshot = config.get("include_snapshot", True)
     if not args.motion_only and not args.model_path.is_file():
         parser.error(
             f"model not found: {args.model_path}; run scripts/download_model.py "
@@ -284,12 +419,11 @@ def main(argv: list[str] | None = None) -> int:
     state = StateStore(args.state_db)
     try:
         watcher = DirectoryWatcher(
-            args.input_dirs,
+            input_directories,
             args.motion_dir,
             state,
             detector_config,
-            args.motion_webhook_url,
-            args.no_motion_webhook_url,
+            args.default_webhook_url or "",
             args.stable_seconds,
             args.stable_observations,
             args.poll_seconds,
@@ -299,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
             object_sample_fps=args.object_sample_fps,
             max_workers=args.max_workers,
             include_snapshot=args.include_snapshot,
+            discord_user_id=args.discord_user_id,
         )
         if args.once:
             watcher.scan_once(force_ready=True)

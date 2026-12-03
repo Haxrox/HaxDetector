@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 from threading import Barrier, Lock
 
-from haxdetector.models import DetectorConfig
+from haxdetector.models import DetectorConfig, InputDirectory
 from haxdetector.state import StateStore
 from haxdetector.watcher import DirectoryWatcher, StabilityTracker
 
@@ -60,7 +60,6 @@ def test_watcher_rejects_output_inside_input(tmp_path):
                 state,
                 DetectorConfig(),
                 "https://example.test/motion",
-                "https://example.test/no-motion",
             )
         except ValueError as error:
             assert "must not be inside its input directory" in str(error)
@@ -74,7 +73,7 @@ def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch, capl
     import haxdetector.watcher as watcher_module
 
     input_root = tmp_path / "input"
-    source = input_root / "Camera" / "2026-07-19" / "Camera-00-00-00.mp4"
+    source = input_root / "Source" / "2026-07-19" / "clip-00-00-00.mp4"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"completed video")
     motion_root = tmp_path / "motion"
@@ -85,7 +84,7 @@ def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch, capl
     monkeypatch.setattr(
         watcher_module,
         "process_video",
-        lambda *_args: calls.append(_args[2]) or (),
+        lambda *_args, **_kwargs: calls.append(_args[2]) or (),
     )
     watcher = DirectoryWatcher(
         input_root,
@@ -93,7 +92,6 @@ def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch, capl
         state,
         DetectorConfig(),
         "https://example.test/motion",
-        "https://example.test/no-motion",
         stable_seconds=0,
         stable_observations=1,
     )
@@ -112,11 +110,11 @@ def test_watcher_processes_files_oldest_first_within_a_directory(
 ):
     import haxdetector.watcher as watcher_module
 
-    input_root = tmp_path / "Camera"
+    input_root = tmp_path / "Input"
     recordings = (
-        input_root / "2026-07-20" / "Camera-09-00-00.mp4",
-        input_root / "2026-07-19" / "Camera-10-00-00.mp4",
-        input_root / "2026-07-19" / "Camera-08-00-00.mp4",
+        input_root / "2026-07-20" / "clip-09-00-00.mp4",
+        input_root / "2026-07-19" / "clip-10-00-00.mp4",
+        input_root / "2026-07-19" / "clip-08-00-00.mp4",
     )
     for source in recordings:
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -128,7 +126,7 @@ def test_watcher_processes_files_oldest_first_within_a_directory(
     monkeypatch.setattr(
         watcher_module,
         "process_video",
-        lambda *args: calls.append(args[2]) or (),
+        lambda *args, **_kwargs: calls.append(args[2]) or (),
     )
     watcher = DirectoryWatcher(
         input_root,
@@ -136,7 +134,6 @@ def test_watcher_processes_files_oldest_first_within_a_directory(
         state,
         DetectorConfig(),
         "https://example.test/motion",
-        "https://example.test/no-motion",
         stable_seconds=0,
         stable_observations=1,
     )
@@ -150,21 +147,21 @@ def test_watcher_processes_files_oldest_first_within_a_directory(
         state.close()
 
 
-def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
+def test_watcher_routes_multiple_input_roots_to_named_output_folders(
     tmp_path, monkeypatch
 ):
     import haxdetector.watcher as watcher_module
 
-    input_parent = tmp_path / "Arlo"
-    front_door = input_parent / "Front Door"
-    garage = input_parent / "Garage"
+    input_parent = tmp_path / "Inputs"
+    source_one = input_parent / "Source One"
+    source_two = input_parent / "Source Two"
     source_files = []
-    for camera_root in (front_door, garage):
+    for input_root in (source_one, source_two):
         for index in range(2):
             source = (
-                camera_root
+                input_root
                 / "2026-07-19"
-                / f"{camera_root.name}-{index}.mp4"
+                / f"clip-{index}.mp4"
             )
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_bytes(b"completed video")
@@ -173,6 +170,7 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
     motion_root = input_parent / "Motion"
     state = StateStore(tmp_path / "state.sqlite3")
     calls = []
+    forwarded = []
     start_together = Barrier(2)
     active_lock = Lock()
     active_by_root = {}
@@ -180,7 +178,7 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
 
     monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
 
-    def fake_process(*args):
+    def fake_process(*args, **kwargs):
         input_root = args[0]
         with active_lock:
             active_by_root[input_root] = active_by_root.get(input_root, 0) + 1
@@ -191,6 +189,7 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
         try:
             start_together.wait(timeout=3)
             calls.append(args)
+            forwarded.append(kwargs)
             return ()
         finally:
             with active_lock:
@@ -202,14 +201,26 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
         fake_process,
     )
     watcher = DirectoryWatcher(
-        (front_door, garage),
+        (
+            InputDirectory(
+                source_one,
+                webhook_url="https://example.test/source-one",
+                motion_threshold=0.01,
+                object_confidence_threshold=0.91,
+            ),
+            InputDirectory(
+                source_two,
+                motion_threshold=0.02,
+                object_confidence_threshold=0.84,
+            ),
+        ),
         motion_root,
         state,
         DetectorConfig(),
         "https://example.test/motion",
-        "https://example.test/no-motion",
         stable_seconds=0,
         stable_observations=1,
+        discord_user_id="123456789012345678",
     )
     try:
         assert watcher.scan_once(force_ready=True) == 4
@@ -221,13 +232,30 @@ def test_watcher_routes_multiple_camera_roots_to_named_output_folders(
                 motion_root / input_root.name,
                 source.resolve(),
             )
-            for input_root in (front_door, garage)
+            for input_root in (source_one, source_two)
             for source in source_files
             if source.is_relative_to(input_root)
         }
         assert max_active_by_root == {
-            front_door.resolve(): 1,
-            garage.resolve(): 1,
+            source_one.resolve(): 1,
+            source_two.resolve(): 1,
+        }
+        assert {
+            (
+                kwargs["input_webhook_url"],
+                kwargs["object_confidence_threshold"],
+                kwargs["discord_user_id"],
+            )
+            for kwargs in forwarded
+        } == {
+            ("https://example.test/source-one", 0.91, "123456789012345678"),
+            (None, 0.84, "123456789012345678"),
+        }
+        assert {
+            args[0]: args[3].motion_threshold for args in calls
+        } == {
+            source_one.resolve(): 0.01,
+            source_two.resolve(): 0.02,
         }
     finally:
         state.close()

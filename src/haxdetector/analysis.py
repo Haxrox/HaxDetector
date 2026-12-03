@@ -164,10 +164,15 @@ def analyze_video(
     ffprobe: str = "ffprobe",
     object_detector: YoloXDetector | None = None,
     object_sample_fps: float = 2.0,
+    object_confidence_threshold: float | None = None,
 ) -> VideoAnalysis:
     path = Path(path)
     if object_detector is not None and object_sample_fps <= 0:
         raise ValueError("object_sample_fps must be greater than zero")
+    if object_confidence_threshold is not None and not (
+        0 < object_confidence_threshold < 1
+    ):
+        raise ValueError("object_confidence_threshold must be between zero and one")
     duration = probe_video(path, ffprobe)
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
@@ -233,7 +238,11 @@ def analyze_video(
                     and timestamp >= next_object_sample
                 ):
                     object_detections.extend(
-                        object_detector.detect(original_frame, timestamp)
+                        object_detector.detect(
+                            original_frame,
+                            timestamp,
+                            object_confidence_threshold,
+                        )
                     )
                     next_object_sample = timestamp + 1.0 / object_sample_fps
             frame_index += 1

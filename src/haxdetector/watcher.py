@@ -1,12 +1,13 @@
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import replace
 import logging
 import time
 from pathlib import Path
 from threading import Event
 
-from haxdetector.models import DetectorConfig
+from haxdetector.models import DetectorConfig, InputDirectory
 from haxdetector.media import probe_video, source_start_time
 from haxdetector.object_detector import YoloXDetector
 from haxdetector.processor import process_video
@@ -54,12 +55,11 @@ class StabilityTracker:
 class DirectoryWatcher:
     def __init__(
         self,
-        input_roots: Path | Sequence[Path],
+        input_roots: InputDirectory | Path | Sequence[InputDirectory | Path],
         motion_root: Path,
         state: StateStore,
         detector_config: DetectorConfig,
-        motion_webhook_url: str,
-        no_motion_webhook_url: str,
+        default_webhook_url: str,
         stable_seconds: float = 60.0,
         stable_observations: int = 3,
         poll_seconds: float = 15.0,
@@ -70,11 +70,35 @@ class DirectoryWatcher:
         object_detector: YoloXDetector | None = None,
         object_sample_fps: float = 2.0,
         max_workers: int | None = None,
-        include_snapshot: bool = False,
+        include_snapshot: bool = True,
+        discord_user_id: str | None = None,
     ):
-        if isinstance(input_roots, (str, Path)):
-            input_roots = (Path(input_roots),)
-        self.input_roots = tuple(Path(root).resolve() for root in input_roots)
+        if isinstance(input_roots, (str, Path, InputDirectory)):
+            input_roots = (input_roots,)
+        input_directories = tuple(
+            InputDirectory(
+                path=Path(
+                    item.path if isinstance(item, InputDirectory) else item
+                ).resolve(),
+                webhook_url=(
+                    item.webhook_url if isinstance(item, InputDirectory) else None
+                ),
+                motion_threshold=(
+                    item.motion_threshold if isinstance(item, InputDirectory) else None
+                ),
+                object_confidence_threshold=(
+                    item.object_confidence_threshold
+                    if isinstance(item, InputDirectory)
+                    else None
+                ),
+            )
+            for item in input_roots
+        )
+        self.input_directories = input_directories
+        self.input_roots = tuple(item.path for item in input_directories)
+        self.input_directories_by_root = {
+            item.path: item for item in input_directories
+        }
         if not self.input_roots:
             raise ValueError("At least one input directory is required")
         if len({root.name for root in self.input_roots}) != len(self.input_roots):
@@ -108,8 +132,8 @@ class DirectoryWatcher:
             raise ValueError("max_workers must be at least one")
         self.state = state
         self.detector_config = detector_config
-        self.motion_webhook_url = motion_webhook_url
-        self.no_motion_webhook_url = no_motion_webhook_url
+        self.default_webhook_url = default_webhook_url
+        self.discord_user_id = discord_user_id
         self.stability = StabilityTracker(stable_seconds, stable_observations)
         self.poll_seconds = poll_seconds
         self.pre_roll_seconds = pre_roll_seconds
@@ -131,13 +155,26 @@ class DirectoryWatcher:
         if force_ready:
             probe_video(source, self.ffprobe)
 
+        input_config = self.input_directories_by_root[input_root]
+        detector_config = self.detector_config
+        if input_config.motion_threshold is not None:
+            detector_config = replace(
+                detector_config,
+                motion_threshold=input_config.motion_threshold,
+            )
+        object_confidence_threshold = input_config.object_confidence_threshold
+        if object_confidence_threshold is None and self.object_detector is not None:
+            object_confidence_threshold = getattr(
+                self.object_detector,
+                "confidence_threshold",
+                None,
+            )
         process_video(
             input_root,
             self.motion_root / input_root.name,
             source,
-            self.detector_config,
-            self.motion_webhook_url,
-            self.no_motion_webhook_url,
+            detector_config,
+            self.default_webhook_url,
             self.pre_roll_seconds,
             self.post_roll_seconds,
             self.ffmpeg,
@@ -145,6 +182,9 @@ class DirectoryWatcher:
             self.object_detector,
             self.object_sample_fps,
             self.include_snapshot,
+            input_webhook_url=input_config.webhook_url,
+            object_confidence_threshold=object_confidence_threshold,
+            discord_user_id=self.discord_user_id,
         )
 
     def _mark_failed(

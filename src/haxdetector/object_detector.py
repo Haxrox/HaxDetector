@@ -66,7 +66,19 @@ class YoloXDetector:
             )
         return np.concatenate(grids), np.concatenate(expanded_strides)
 
-    def detect(self, frame: np.ndarray, timestamp_seconds: float) -> tuple[ObjectDetection, ...]:
+    def detect(
+        self,
+        frame: np.ndarray,
+        timestamp_seconds: float,
+        confidence_threshold: float | None = None,
+    ) -> tuple[ObjectDetection, ...]:
+        confidence_threshold = (
+            self.confidence_threshold
+            if confidence_threshold is None
+            else confidence_threshold
+        )
+        if not 0 < confidence_threshold < 1:
+            raise ValueError("confidence_threshold must be between zero and one")
         frame_height, frame_width = frame.shape[:2]
         scale = min(
             self.input_size / frame_width,
@@ -105,7 +117,7 @@ class YoloXDetector:
         class_scores = decoded[:, 4:5] * decoded[:, 5:]
         class_ids = np.argmax(class_scores, axis=1)
         scores = class_scores[np.arange(class_scores.shape[0]), class_ids]
-        selected = np.flatnonzero(scores >= self.confidence_threshold)
+        selected = np.flatnonzero(scores >= confidence_threshold)
         if selected.size == 0:
             return ()
 
@@ -137,7 +149,7 @@ class YoloXDetector:
             keep = cv2.dnn.NMSBoxes(
                 rects,
                 class_scores_list,
-                self.confidence_threshold,
+                confidence_threshold,
                 self.nms_threshold,
             )
             for kept_position in np.asarray(keep).reshape(-1):
