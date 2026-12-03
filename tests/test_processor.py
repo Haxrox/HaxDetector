@@ -50,6 +50,7 @@ def test_no_motion_uses_input_webhook_and_reports_score_and_disk(
     assert "mention_user_id" not in sent[0][1]
     field_values = {name: value for name, value, _inline in sent[0][0][2]}
     assert field_values["Input"] == "Source One"
+    assert field_values["Input clip"] == str(source.resolve())
     assert field_values["Maximum motion score"] == "0.00120"
     assert field_values["Motion threshold"] == "0.00300"
     assert "Source recording start" in field_values
@@ -142,6 +143,8 @@ def test_motion_clip_includes_object_details_and_keeps_source(tmp_path, monkeypa
     assert sent[0][0][2][0][0] == "Input"
     assert analysis_calls[0][-1] == 0.91
     fields = {name: value for name, value, _inline in sent[0][0][2]}
+    assert fields["Input clip"] == str(source.resolve())
+    assert fields["Clip"] == str(clips[0].resolve())
     assert fields["Detected types"] == "car (99%), person (91%)"
     assert "car at +66.0s: (300,80)-(500,220), 99%" in fields["Bounding boxes"]
     assert extracted[0][3][0].label == "person"

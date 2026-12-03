@@ -210,8 +210,8 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
     captured = {}
 
     class FakeState:
-        def __init__(self, _path):
-            pass
+        def __init__(self, path):
+            captured["state_db"] = path
 
         def close(self):
             pass
@@ -232,6 +232,7 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
     monkeypatch.setattr(cli, "configure_logging", lambda *_args: None)
 
     assert cli.main(["--config", str(config_path), "--motion-only", "--once"]) == 0
+    assert captured["state_db"] == tmp_path / ".haxdetector" / "state.sqlite3"
     assert tuple(item.path for item in captured["args"][0]) == (
         source_one,
         source_two,

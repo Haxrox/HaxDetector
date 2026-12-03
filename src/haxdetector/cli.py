@@ -364,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         args.motion_dir = args.motion_dir.expanduser()
 
     if args.state_db is None:
-        args.state_db = Path.home() / ".local" / "state" / "haxdetector" / "state.sqlite3"
+        args.state_db = config_file.parent / ".haxdetector" / "state.sqlite3"
 
     if not args.default_webhook_url and any(
         input_dir.webhook_url is None for input_dir in input_directories

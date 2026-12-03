@@ -56,6 +56,7 @@ def process_video(
             [
                 ("Input", input_name, True),
                 ("Video", relative.name, False),
+                ("Input clip", str(source.resolve()), False),
                 ("Video date", source_start.date().isoformat(), True),
                 ("Source recording start", source_start.isoformat(), False),
                 (
@@ -163,13 +164,14 @@ def process_video(
             "Motion detected",
             [
                 ("Input", input_name, True),
+                ("Input clip", str(source.resolve()), False),
                 ("Event start", event_time.isoformat(), False),
                 ("Motion score", f"{window.peak_score:.5f}", True),
                 ("Motion threshold", f"{detector_config.motion_threshold:.5f}", True),
                 ("Detected types", object_summary, False),
                 ("Bounding boxes", box_summary, False),
                 ("Merged events", str(window.event_count), True),
-                ("Clip", destination.name, False),
+                ("Clip", str(destination.resolve()), False),
                 ("Clip coverage", note, False),
                 ("Disk usage", disk_usage_value(motion_root), False),
             ],

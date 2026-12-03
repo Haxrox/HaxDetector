@@ -65,7 +65,7 @@ bash run.sh \
   --once
 ```
 
-HaxDetector sends one Discord embed per motion clip, with input name, event/source timestamp, motion score and threshold, recognized object types and confidence, bounding-box coordinates, and disk usage for the filesystem containing `motion_dir`, shown as both percent used and `used / total` in human-readable units. Motion alerts ping only the configured user ID, when set. Annotated image attachments are enabled by default when an object box is available.
+HaxDetector sends one Discord embed per motion clip, with input name and full input/output clip paths, event/source timestamp, motion score and threshold, recognized object types and confidence, bounding-box coordinates, and disk usage for the filesystem containing `motion_dir`, shown as both percent used and `used / total` in human-readable units. No-motion embeds also include the full input clip path. Motion alerts ping only the configured user ID, when set. Annotated image attachments are enabled by default when an object box is available.
 
 Webhook failures log the HTTP status, response body, and safe diagnostic headers (`Server`, `CF-Ray`, and `Content-Type`) to help diagnose rejected sends; the webhook URL is not logged.
 
@@ -110,7 +110,9 @@ The motion detector uses OpenCV MOG2 foreground extraction and connected-compone
 
 The current pipeline uses CPU inference. By default, one worker handles each input directory, processing that directory's files sequentially; `max_workers` or `--max-workers` can cap concurrent input processing. Benchmark representative recordings on the deployment host and tune this limit before unattended operation.
 
-Persistent state defaults to `~/.local/state/haxdetector/state.sqlite3`, outside both the source and motion trees. The database stores each resolved source path and its size/modified-time fingerprint, along with processing status, attempt count, last error, and retry time. A deleted source does not remove its database row; rows are not currently pruned automatically. Database growth is therefore proportional to distinct file versions, not polling frequency. Failures are retried with exponential backoff; the original videos remain untouched.
+Persistent state defaults to `.haxdetector/state.sqlite3` beside the config file, inside the repository when using its default `config.json`. This directory is ignored by Git. The database stores each resolved source path and its size/modified-time fingerprint, along with processing status, attempt count, last error, and retry time. A deleted source does not remove its database row; rows are not currently pruned automatically. Database growth is therefore proportional to distinct file versions, not polling frequency. Failures are retried with exponential backoff; the original videos remain untouched.
+
+To clear the processed-file cache and start over, stop HaxDetector and remove `.haxdetector/state.sqlite3` beside the config file, then restart it. If you set `state_db` in `config.json` or use `--state-db`, remove that database file instead. This clears processing history only; it does not delete source videos or existing motion clips, so reprocessing may send duplicate alerts.
 
 ## User service
 
