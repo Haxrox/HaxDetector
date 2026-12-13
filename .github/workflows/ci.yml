@@ -19,7 +19,7 @@ permissions:
 jobs:
   preflight:
     name: Preflight
-    uses: Haxrox/HaxGHA/.github/workflows/reuse-preflight.yml@942a591946b97766834d527df54ec388a19aa1a5
+    uses: Haxrox/HaxGHA/.github/workflows/reuse-preflight.yml@v1
     permissions:
       contents: read
       pull-requests: read
@@ -69,6 +69,6 @@ jobs:
     name: CI Gate
     needs: [preflight, lint-and-test]
     if: always()
-    uses: Haxrox/HaxGHA/.github/workflows/reuse-ci-gate.yml@942a591946b97766834d527df54ec388a19aa1a5
+    uses: Haxrox/HaxGHA/.github/workflows/reuse-ci-gate.yml@v1
     with:
       job-results: ${{ toJSON(needs) }}
