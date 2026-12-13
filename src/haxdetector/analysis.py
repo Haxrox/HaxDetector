@@ -2,31 +2,95 @@ import logging
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from haxdetector.media import probe_video
 from haxdetector.models import (
     DetectorConfig,
     MotionEvent,
+    MotionRegion,
     MotionWindow,
     ObjectDetection,
     VideoAnalysis,
 )
-from haxdetector.object_detector import YoloXDetector
+from haxdetector.object_detector import ObjectDetector
 
 logger = logging.getLogger(__name__)
 
+# Prevent OpenCV from spawning 48 threads across both Xeon sockets
+cv2.setNumThreads(1)
 
-def _foreground_ratio(mask, min_component_area: int) -> float:
+
+def _apply_ignore_zones(
+    mask: np.ndarray,
+    ignore_zones: tuple[tuple[float, float, float, float], ...],
+) -> None:
+    if not ignore_zones:
+        return
+    height, width = mask.shape[:2]
+    for x1_norm, y1_norm, x2_norm, y2_norm in ignore_zones:
+        x1 = max(0, min(width, round(x1_norm * width)))
+        y1 = max(0, min(height, round(y1_norm * height)))
+        x2 = max(x1, min(width, round(x2_norm * width)))
+        y2 = max(y1, min(height, round(y2_norm * height)))
+        mask[y1:y2, x1:x2] = 0
+
+
+def _foreground_regions(
+    mask: np.ndarray,
+    min_component_area: int,
+    timestamp_seconds: float,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[float, tuple[MotionRegion, ...]]:
     count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if count <= 1:
-        return 0.0
+        return 0.0, ()
 
-    area = sum(
-        int(stats[index, cv2.CC_STAT_AREA])
+    components = [
+        (int(stats[index, cv2.CC_STAT_AREA]), index)
         for index in range(1, count)
         if int(stats[index, cv2.CC_STAT_AREA]) >= min_component_area
+    ]
+    area = sum(component_area for component_area, _ in components)
+    mask_height, mask_width = mask.shape[:2]
+    regions = tuple(
+        MotionRegion(
+            timestamp_seconds=timestamp_seconds,
+            x1=max(
+                0,
+                round(int(stats[index, cv2.CC_STAT_LEFT]) * frame_width / mask_width),
+            ),
+            y1=max(
+                0,
+                round(int(stats[index, cv2.CC_STAT_TOP]) * frame_height / mask_height),
+            ),
+            x2=min(
+                frame_width,
+                round(
+                    (
+                        int(stats[index, cv2.CC_STAT_LEFT])
+                        + int(stats[index, cv2.CC_STAT_WIDTH])
+                    )
+                    * frame_width / mask_width
+                ),
+            ),
+            y2=min(
+                frame_height,
+                round(
+                    (
+                        int(stats[index, cv2.CC_STAT_TOP])
+                        + int(stats[index, cv2.CC_STAT_HEIGHT])
+                    )
+                    * frame_height / mask_height
+                ),
+            ),
+            frame_width=frame_width,
+            frame_height=frame_height,
+        )
+        for _, index in sorted(components, reverse=True)[:8]
     )
-    return area / float(mask.shape[0] * mask.shape[1])
+    return area / float(mask_height * mask_width), regions
 
 
 def events_from_scores(
@@ -38,20 +102,26 @@ def events_from_scores(
     candidate_last: float | None = None
     candidate_count = 0
     candidate_peak = 0.0
+    candidate_peak_ts = 0.0
     active_start: float | None = None
     active_last: float | None = None
     active_peak = 0.0
+    active_peak_ts = 0.0
 
     def finish_active() -> None:
-        nonlocal active_start, active_last, active_peak
+        nonlocal active_start, active_last, active_peak, active_peak_ts
         if active_start is not None and active_last is not None:
-            events.append(MotionEvent(active_start, active_last, active_peak))
+            events.append(
+                MotionEvent(active_start, active_last, active_peak, active_peak_ts)
+            )
         active_start = None
         active_last = None
         active_peak = 0.0
+        active_peak_ts = 0.0
 
     for timestamp, score in samples:
-        is_motion = score >= config.motion_threshold
+        # Reject global auto-exposure / headlight / IR-cut spikes above max_motion_threshold
+        is_motion = config.motion_threshold <= score <= config.max_motion_threshold
 
         if active_start is not None:
             if is_motion:
@@ -62,7 +132,9 @@ def events_from_scores(
                     finish_active()
                 else:
                     active_last = timestamp
-                    active_peak = max(active_peak, score)
+                    if score > active_peak:
+                        active_peak = score
+                        active_peak_ts = timestamp
                     continue
             elif (
                 active_last is not None
@@ -79,6 +151,7 @@ def events_from_scores(
                 candidate_last = None
                 candidate_count = 0
                 candidate_peak = 0.0
+                candidate_peak_ts = 0.0
             continue
 
         if (
@@ -88,25 +161,35 @@ def events_from_scores(
             candidate_start = timestamp
             candidate_count = 0
             candidate_peak = 0.0
+            candidate_peak_ts = timestamp
 
         candidate_last = timestamp
         candidate_count += 1
-        candidate_peak = max(candidate_peak, score)
+        if score > candidate_peak:
+            candidate_peak = score
+            candidate_peak_ts = timestamp
 
         if candidate_count >= config.min_motion_samples:
             active_start = candidate_start
             active_last = candidate_last
             active_peak = candidate_peak
+            active_peak_ts = candidate_peak_ts
             candidate_start = None
             candidate_last = None
             candidate_count = 0
             candidate_peak = 0.0
+            candidate_peak_ts = 0.0
 
     if active_start is not None:
         finish_active()
     elif candidate_count >= config.min_motion_samples and candidate_start is not None:
         events.append(
-            MotionEvent(candidate_start, candidate_last or candidate_start, candidate_peak)
+            MotionEvent(
+                candidate_start,
+                candidate_last or candidate_start,
+                candidate_peak,
+                candidate_peak_ts or candidate_start,
+            )
         )
 
     return tuple(events)
@@ -129,9 +212,13 @@ def merge_padded_windows(
         clip_end = min(duration_seconds, event.end_seconds + post_roll_seconds)
         missing_pre = event.start_seconds < pre_roll_seconds
         missing_post = duration_seconds - event.end_seconds < post_roll_seconds
+        event_peak_ts = event.peak_timestamp_seconds or (
+            (event.start_seconds + event.end_seconds) / 2.0
+        )
 
         if windows and clip_start <= windows[-1].clip_end_seconds:
             previous = windows[-1]
+            use_new_peak = event.peak_score > previous.peak_score
             windows[-1] = MotionWindow(
                 clip_start_seconds=previous.clip_start_seconds,
                 clip_end_seconds=max(previous.clip_end_seconds, clip_end),
@@ -141,6 +228,9 @@ def merge_padded_windows(
                 event_count=previous.event_count + 1,
                 missing_pre_roll=previous.missing_pre_roll,
                 missing_post_roll=missing_post,
+                peak_timestamp_seconds=(
+                    event_peak_ts if use_new_peak else previous.peak_timestamp_seconds
+                ),
             )
         else:
             windows.append(
@@ -153,6 +243,7 @@ def merge_padded_windows(
                     event_count=1,
                     missing_pre_roll=missing_pre,
                     missing_post_roll=missing_post,
+                    peak_timestamp_seconds=event_peak_ts,
                 )
             )
     return tuple(windows)
@@ -162,17 +253,11 @@ def analyze_video(
     path: Path,
     config: DetectorConfig,
     ffprobe: str = "ffprobe",
-    object_detector: YoloXDetector | None = None,
+    object_detector: ObjectDetector | None = None,
     object_sample_fps: float = 2.0,
     object_confidence_threshold: float | None = None,
 ) -> VideoAnalysis:
     path = Path(path)
-    if object_detector is not None and object_sample_fps <= 0:
-        raise ValueError("object_sample_fps must be greater than zero")
-    if object_confidence_threshold is not None and not (
-        0 < object_confidence_threshold < 1
-    ):
-        raise ValueError("object_confidence_threshold must be between zero and one")
     duration = probe_video(path, ffprobe)
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
@@ -181,16 +266,24 @@ def analyze_video(
     subtractor = cv2.createBackgroundSubtractorMOG2(
         history=config.history,
         varThreshold=config.variance_threshold,
-        detectShadows=False,
+        detectShadows=config.ignore_shadows,
     )
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    close_size = max(3, config.close_kernel_size | 1)
+    close_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (close_size, close_size)
+    )
+    blur_size = config.blur_kernel_size | 1 if config.blur_kernel_size > 1 else 0
+
     sample_interval = 1.0 / config.sample_fps
     next_sample = 0.0
     next_object_sample = 0.0
+    consecutive_motion_hits = 0
     frame_index = 0
     previous_timestamp = -1.0
     samples: list[tuple[float, float]] = []
     object_detections: list[ObjectDetection] = []
+    motion_regions: list[MotionRegion] = []
     max_score = 0.0
 
     try:
@@ -203,7 +296,11 @@ def analyze_video(
             timestamp = reported_ms / 1000.0
             if timestamp <= previous_timestamp:
                 fps = capture.get(cv2.CAP_PROP_FPS)
-                timestamp = frame_index / fps if fps > 0 else previous_timestamp + sample_interval
+                timestamp = (
+                    frame_index / fps
+                    if fps > 0
+                    else previous_timestamp + sample_interval
+                )
             previous_timestamp = timestamp
 
             if timestamp + 1e-6 < next_sample:
@@ -222,19 +319,46 @@ def analyze_video(
                     interpolation=cv2.INTER_AREA,
                 )
 
+            if blur_size >= 3:
+                frame = cv2.GaussianBlur(frame, (blur_size, blur_size), 0)
+
             mask = subtractor.apply(frame)
             if timestamp >= config.warmup_seconds:
-                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+                if config.ignore_shadows:
+                    # MOG2 marks shadows as 127 and true foreground as 255
+                    _, mask = cv2.threshold(mask, 200, 255, cv2.THRESH_BINARY)
+
+                _apply_ignore_zones(mask, config.ignore_zones)
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
+                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+
                 min_area = max(
                     1,
                     round(mask.shape[0] * mask.shape[1] * config.min_component_ratio),
                 )
-                score = _foreground_ratio(mask, min_area)
+                score, frame_regions = _foreground_regions(
+                    mask,
+                    min_area,
+                    timestamp,
+                    width,
+                    height,
+                )
                 samples.append((timestamp, score))
                 max_score = max(max_score, score)
+
+                valid_motion = (
+                    config.motion_threshold <= score <= config.max_motion_threshold
+                )
+                if valid_motion:
+                    motion_regions.extend(frame_regions)
+                consecutive_motion_hits = (
+                    consecutive_motion_hits + 1 if valid_motion else 0
+                )
+
+                # Only run Stage 1 object detection once motion persists for >= 2 samples
                 if (
                     object_detector is not None
-                    and score >= config.motion_threshold
+                    and consecutive_motion_hits >= 2
                     and timestamp >= next_object_sample
                 ):
                     object_detections.extend(
@@ -262,5 +386,5 @@ def analyze_video(
         max_score,
         events,
         tuple(object_detections),
+        tuple(motion_regions),
     )
-

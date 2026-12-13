@@ -1,4 +1,10 @@
-from haxdetector.analysis import events_from_scores, merge_padded_windows
+import numpy as np
+
+from haxdetector.analysis import (
+    _foreground_regions,
+    events_from_scores,
+    merge_padded_windows,
+)
 from haxdetector.models import DetectorConfig, MotionEvent
 
 
@@ -21,7 +27,7 @@ def test_events_require_confirmation_and_include_motion_interval():
         config,
     )
 
-    assert events == (MotionEvent(1.0, 1.5, 0.3),)
+    assert events == (MotionEvent(1.0, 1.5, 0.3, 1.5),)
 
 
 def test_events_split_after_quiet_gap():
@@ -36,7 +42,47 @@ def test_events_split_after_quiet_gap():
         config,
     )
 
-    assert events == (MotionEvent(1.0, 1.0, 0.2), MotionEvent(4.0, 4.0, 0.25))
+    assert events == (
+        MotionEvent(1.0, 1.0, 0.2, 1.0),
+        MotionEvent(4.0, 4.0, 0.25, 4.0),
+    )
+
+
+def test_detector_defaults_favor_small_and_fast_motion():
+    config = DetectorConfig()
+
+    assert config.sample_fps == 6.0
+    assert config.resize_width == 960
+    assert config.variance_threshold == 20.0
+    assert config.min_component_ratio == 0.001
+    assert config.motion_threshold == 0.003
+    assert config.max_motion_threshold == 0.65
+    assert config.min_motion_samples == 2
+    assert config.blur_kernel_size == 3
+    assert config.close_kernel_size == 5
+
+
+def test_foreground_regions_scale_boxes_back_to_source_resolution():
+    mask = np.zeros((50, 100), dtype=np.uint8)
+    mask[10:20, 20:30] = 255
+
+    score, regions = _foreground_regions(
+        mask,
+        min_component_area=50,
+        timestamp_seconds=1.25,
+        frame_width=200,
+        frame_height=100,
+    )
+
+    assert score == 0.02
+    assert len(regions) == 1
+    assert (regions[0].x1, regions[0].y1, regions[0].x2, regions[0].y2) == (
+        40,
+        20,
+        60,
+        40,
+    )
+    assert regions[0].timestamp_seconds == 1.25
 
 
 def test_overlapping_padded_windows_merge():

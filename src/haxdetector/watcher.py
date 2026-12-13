@@ -7,15 +7,14 @@ import time
 from pathlib import Path
 from threading import Event
 
-from haxdetector.models import DetectorConfig, InputDirectory
-from haxdetector.media import probe_video, source_start_time
-from haxdetector.object_detector import YoloXDetector
+from haxdetector.models import DetectorConfig, VlmConfig, InputDirectory
+from haxdetector.media import CorruptMediaError, source_start_time
+from haxdetector.object_detector import ObjectDetector
 from haxdetector.processor import process_video
 from haxdetector.state import StateStore
 
 logger = logging.getLogger(__name__)
 VIDEO_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".avi"}
-
 
 def _recording_order(source: Path) -> tuple[float, str]:
     try:
@@ -67,11 +66,12 @@ class DirectoryWatcher:
         post_roll_seconds: float = 60.0,
         ffmpeg: str = "ffmpeg",
         ffprobe: str = "ffprobe",
-        object_detector: YoloXDetector | None = None,
+        object_detector: ObjectDetector | None = None,
         object_sample_fps: float = 2.0,
         max_workers: int | None = None,
         include_snapshot: bool = True,
         discord_user_id: str | None = None,
+        vlm_config: VlmConfig | None = None,
     ):
         if isinstance(input_roots, (str, Path, InputDirectory)):
             input_roots = (input_roots,)
@@ -90,6 +90,9 @@ class DirectoryWatcher:
                     item.object_confidence_threshold
                     if isinstance(item, InputDirectory)
                     else None
+                ),
+                object_classes=(
+                    item.object_classes if isinstance(item, InputDirectory) else None
                 ),
             )
             for item in input_roots
@@ -144,16 +147,14 @@ class DirectoryWatcher:
         self.object_sample_fps = object_sample_fps
         self.max_workers = max_workers
         self.include_snapshot = include_snapshot
+        self.vlm_config = vlm_config
 
     def _process_candidate(
         self,
         input_root: Path,
         source: Path,
-        force_ready: bool,
     ) -> None:
         logger.info("Processing video %s", source)
-        if force_ready:
-            probe_video(source, self.ffprobe)
 
         input_config = self.input_directories_by_root[input_root]
         detector_config = self.detector_config
@@ -184,7 +185,9 @@ class DirectoryWatcher:
             self.include_snapshot,
             input_webhook_url=input_config.webhook_url,
             object_confidence_threshold=object_confidence_threshold,
+            object_classes=input_config.object_classes,
             discord_user_id=self.discord_user_id,
+            vlm_config=self.vlm_config,
         )
 
     def _mark_failed(
@@ -248,7 +251,6 @@ class DirectoryWatcher:
                             self._process_candidate,
                             input_root,
                             source,
-                            force_ready,
                         )
                     except Exception as error:
                         logger.exception("Failed to process %s: %s", source, error)
@@ -268,6 +270,10 @@ class DirectoryWatcher:
                         future.result()
                         self.state.mark_complete(source, fingerprint)
                         completed_count += 1
+                    except CorruptMediaError as error:
+                        logger.warning("Skipping unreadable video %s: %s", source, error)
+                        self.state.mark_skipped(source, fingerprint, str(error))
+                        completed_count += 1
                     except Exception as error:
                         logger.exception("Failed to process %s: %s", source, error)
                         self._mark_failed(source, fingerprint, error)
@@ -279,4 +285,3 @@ class DirectoryWatcher:
         while not stop_event.is_set():
             self.scan_once()
             stop_event.wait(self.poll_seconds)
-

@@ -4,7 +4,10 @@ from threading import Lock
 import cv2
 import numpy as np
 
-from haxdetector.models import ObjectDetection
+from haxdetector.models import MotionRegion, ObjectDetection
+
+# Prevent OpenCV DNN from spawning threads across all logical cores
+cv2.setNumThreads(1)
 
 COCO_CLASSES = (
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train",
@@ -22,6 +25,23 @@ COCO_CLASSES = (
     "scissors", "teddy bear", "hair drier", "toothbrush",
 )
 
+# Ignore static outdoor false-positive magnets (potted plants, chairs, benches, etc.)
+SECURITY_CLASSES = frozenset({
+    "person",
+    "bicycle",
+    "car",
+    "motorcycle",
+    "bus",
+    "truck",
+    "bird",
+    "cat",
+    "dog",
+    "bear",
+    "backpack",
+    "handbag",
+    "suitcase",
+})
+
 
 class YoloXDetector:
     input_size = 640
@@ -32,6 +52,10 @@ class YoloXDetector:
         model_path: Path,
         confidence_threshold: float = 0.35,
         nms_threshold: float = 0.45,
+        allowed_classes: frozenset[str] | set[str] | None = SECURITY_CLASSES,
+        min_box_area_ratio: float = 0.0015,
+        max_box_area_ratio: float = 0.85,
+        rgb_input: bool = False,
     ):
         model_path = Path(model_path)
         if not model_path.is_file():
@@ -40,9 +64,18 @@ class YoloXDetector:
             raise ValueError("confidence_threshold must be between zero and one")
         if not 0 < nms_threshold < 1:
             raise ValueError("nms_threshold must be between zero and one")
+        if not (0.0 <= min_box_area_ratio < max_box_area_ratio <= 1.0):
+            raise ValueError("Invalid min/max box area ratios")
 
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
+        self.allowed_classes = (
+            frozenset(allowed_classes) if allowed_classes is not None else None
+        )
+        self.min_box_area_ratio = min_box_area_ratio
+        self.max_box_area_ratio = max_box_area_ratio
+        self.rgb_input = rgb_input
+
         self.net = cv2.dnn.readNetFromONNX(str(model_path))
         self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
         self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
@@ -79,15 +112,21 @@ class YoloXDetector:
         )
         if not 0 < confidence_threshold < 1:
             raise ValueError("confidence_threshold must be between zero and one")
+
         frame_height, frame_width = frame.shape[:2]
+        frame_area = float(frame_width * frame_height)
         scale = min(
             self.input_size / frame_width,
             self.input_size / frame_height,
         )
         resized_width = max(1, round(frame_width * scale))
         resized_height = max(1, round(frame_height * scale))
+
+        source_image = (
+            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) if self.rgb_input else frame
+        )
         resized = cv2.resize(
-            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+            source_image,
             (resized_width, resized_height),
             interpolation=cv2.INTER_LINEAR,
         )
@@ -101,7 +140,14 @@ class YoloXDetector:
 
         with self._inference_lock:
             self.net.setInput(blob)
-            outputs = np.asarray(self.net.forward(), dtype=np.float32).reshape(-1, 85)
+            raw = np.asarray(self.net.forward(), dtype=np.float32)
+        if raw.size % 85:
+            raise ValueError(
+                f"YOLOX model returned output shape {raw.shape}; expected predictions "
+                "with 85 values each. Select the matching detector for this model."
+            )
+        outputs = raw.reshape(-1, 85)
+
         if outputs.shape[0] != self._grids.shape[0]:
             raise ValueError(
                 f"Unexpected YOLOX output shape: {outputs.shape}; "
@@ -134,6 +180,10 @@ class YoloXDetector:
 
         detections: list[ObjectDetection] = []
         for class_id in np.unique(class_ids[selected]):
+            label = COCO_CLASSES[int(class_id)]
+            if self.allowed_classes is not None and label not in self.allowed_classes:
+                continue
+
             class_positions = np.flatnonzero(class_ids[selected] == class_id)
             class_boxes = boxes[class_positions]
             rects = [
@@ -159,10 +209,17 @@ class YoloXDetector:
                 y1 = max(0, min(frame_height - 1, round(box[1] / scale)))
                 x2 = max(x1 + 1, min(frame_width, round(box[2] / scale)))
                 y2 = max(y1 + 1, min(frame_height, round(box[3] / scale)))
+
+                box_area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
+                if not (
+                    self.min_box_area_ratio <= box_area_ratio <= self.max_box_area_ratio
+                ):
+                    continue
+
                 detections.append(
                     ObjectDetection(
                         timestamp_seconds=timestamp_seconds,
-                        label=COCO_CLASSES[int(class_id)],
+                        label=label,
                         confidence=float(scores[selected[position]]),
                         x1=x1,
                         y1=y1,
@@ -173,7 +230,199 @@ class YoloXDetector:
                     )
                 )
 
-        return tuple(sorted(detections, key=lambda detection: detection.confidence, reverse=True))
+        return tuple(
+            sorted(detections, key=lambda detection: detection.confidence, reverse=True)
+        )
+
+
+class Yolo11Detector:
+    """Detector for Ultralytics YOLOv8, YOLO11, and YOLO26 ONNX exports."""
+
+    input_size = 640
+
+    def __init__(
+        self,
+        model_path: Path,
+        confidence_threshold: float = 0.45,
+        nms_threshold: float = 0.45,
+        allowed_classes: frozenset[str] | set[str] | None = SECURITY_CLASSES,
+        min_box_area_ratio: float = 0.0015,
+        max_box_area_ratio: float = 0.85,
+    ):
+        model_path = Path(model_path)
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Object detection model not found: {model_path}")
+        if not 0 < confidence_threshold < 1:
+            raise ValueError("confidence_threshold must be between zero and one")
+        if not 0 < nms_threshold < 1:
+            raise ValueError("nms_threshold must be between zero and one")
+
+        self.confidence_threshold = confidence_threshold
+        self.nms_threshold = nms_threshold
+        self.allowed_classes = (
+            frozenset(allowed_classes) if allowed_classes is not None else None
+        )
+        self.min_box_area_ratio = min_box_area_ratio
+        self.max_box_area_ratio = max_box_area_ratio
+
+        self.net = cv2.dnn.readNetFromONNX(str(model_path))
+        self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        self._inference_lock = Lock()
+
+    def detect(
+        self,
+        frame: np.ndarray,
+        timestamp_seconds: float,
+        confidence_threshold: float | None = None,
+    ) -> tuple[ObjectDetection, ...]:
+        confidence_threshold = (
+            self.confidence_threshold
+            if confidence_threshold is None
+            else confidence_threshold
+        )
+        if not 0 < confidence_threshold < 1:
+            raise ValueError("confidence_threshold must be between zero and one")
+
+        frame_height, frame_width = frame.shape[:2]
+        frame_area = float(frame_width * frame_height)
+        scale = min(
+            self.input_size / frame_width,
+            self.input_size / frame_height,
+        )
+        resized_width = max(1, round(frame_width * scale))
+        resized_height = max(1, round(frame_height * scale))
+
+        resized = cv2.resize(
+            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+            (resized_width, resized_height),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        pad_x = (self.input_size - resized_width) // 2
+        pad_y = (self.input_size - resized_height) // 2
+        padded = np.full(
+            (self.input_size, self.input_size, 3),
+            114.0,
+            dtype=np.float32,
+        )
+        padded[pad_y : pad_y + resized_height, pad_x : pad_x + resized_width] = resized
+        blob = np.ascontiguousarray(
+            np.transpose(padded / 255.0, (2, 0, 1))[None, ...]
+        )
+
+        with self._inference_lock:
+            self.net.setInput(blob)
+            raw = np.asarray(self.net.forward(), dtype=np.float32)
+
+        if raw.ndim == 3 and raw.shape[0] == 1:
+            raw = raw[0]
+        if raw.ndim != 2:
+            raise ValueError(f"Unexpected Ultralytics output shape: {raw.shape}")
+        class_count = len(COCO_CLASSES)
+        if raw.shape[0] == class_count + 4:
+            outputs = raw.T
+        elif raw.shape[1] == class_count + 4:
+            outputs = raw
+        else:
+            raise ValueError(
+                f"Unexpected Ultralytics output shape: {raw.shape}; "
+                f"expected one dimension to be {class_count + 4}"
+            )
+        class_scores = outputs[:, 4:]
+        class_ids = np.argmax(class_scores, axis=1)
+        scores = class_scores[np.arange(class_scores.shape[0]), class_ids]
+        selected = np.flatnonzero(scores >= confidence_threshold)
+        if selected.size == 0:
+            return ()
+
+        centers = outputs[selected, :2]
+        sizes = outputs[selected, 2:4]
+        boxes = np.column_stack(
+            (
+                centers[:, 0] - sizes[:, 0] / 2,
+                centers[:, 1] - sizes[:, 1] / 2,
+                centers[:, 0] + sizes[:, 0] / 2,
+                centers[:, 1] + sizes[:, 1] / 2,
+            )
+        )
+
+        detections: list[ObjectDetection] = []
+        for class_id in np.unique(class_ids[selected]):
+            label = COCO_CLASSES[int(class_id)]
+            if self.allowed_classes is not None and label not in self.allowed_classes:
+                continue
+
+            class_positions = np.flatnonzero(class_ids[selected] == class_id)
+            class_boxes = boxes[class_positions]
+            rects = [
+                [
+                    float(box[0]),
+                    float(box[1]),
+                    float(max(0.0, box[2] - box[0])),
+                    float(max(0.0, box[3] - box[1])),
+                ]
+                for box in class_boxes
+            ]
+            class_scores_list = scores[selected[class_positions]].astype(float).tolist()
+            keep = cv2.dnn.NMSBoxes(
+                rects,
+                class_scores_list,
+                confidence_threshold,
+                self.nms_threshold,
+            )
+            for kept_position in np.asarray(keep).reshape(-1):
+                position = int(class_positions[int(kept_position)])
+                box = boxes[position]
+                x1 = max(0, min(frame_width - 1, round((box[0] - pad_x) / scale)))
+                y1 = max(0, min(frame_height - 1, round((box[1] - pad_y) / scale)))
+                x2 = max(x1 + 1, min(frame_width, round((box[2] - pad_x) / scale)))
+                y2 = max(y1 + 1, min(frame_height, round((box[3] - pad_y) / scale)))
+
+                box_area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
+                if not (
+                    self.min_box_area_ratio <= box_area_ratio <= self.max_box_area_ratio
+                ):
+                    continue
+
+                detections.append(
+                    ObjectDetection(
+                        timestamp_seconds=timestamp_seconds,
+                        label=label,
+                        confidence=float(scores[selected[position]]),
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        frame_width=frame_width,
+                        frame_height=frame_height,
+                    )
+                )
+
+        return tuple(
+            sorted(detections, key=lambda detection: detection.confidence, reverse=True)
+        )
+
+
+ObjectDetector = YoloXDetector | Yolo11Detector
+
+
+def load_object_detector(
+    model_path: Path,
+    confidence_threshold: float = 0.45,
+    nms_threshold: float = 0.45,
+) -> ObjectDetector:
+    """Choose the output decoder and preprocessing for the selected ONNX model."""
+    detector_type = (
+        YoloXDetector
+        if "yolox" in Path(model_path).name.casefold()
+        else Yolo11Detector
+    )
+    return detector_type(
+        model_path,
+        confidence_threshold,
+        nms_threshold,
+        allowed_classes=None,
+    )
 
 
 def draw_detections(
@@ -181,14 +430,19 @@ def draw_detections(
     detections: tuple[ObjectDetection, ...],
 ) -> np.ndarray:
     annotated = frame.copy()
+    overlay = frame.copy()
     for detection in detections:
         cv2.rectangle(
-            annotated,
+            overlay,
             (detection.x1, detection.y1),
             (detection.x2, detection.y2),
             (0, 255, 0),
             3,
         )
+    if detections:
+        annotated = cv2.addWeighted(overlay, 0.65, frame, 0.35, 0.0)
+
+    for detection in detections:
         label = f"{detection.label} {detection.confidence:.0%}"
         baseline_y = max(24, detection.y1 - 8)
         cv2.putText(
@@ -214,30 +468,86 @@ def draw_detections(
     return annotated
 
 
-def detection_snapshot(
+def draw_motion_regions(
+    frame: np.ndarray,
+    regions: tuple[MotionRegion, ...],
+) -> np.ndarray:
+    annotated = frame.copy()
+    overlay = frame.copy()
+    frame_height, frame_width = annotated.shape[:2]
+    for region in regions:
+        x1 = max(0, min(frame_width - 1, region.x1))
+        y1 = max(0, min(frame_height - 1, region.y1))
+        x2 = max(x1 + 1, min(frame_width, region.x2))
+        y2 = max(y1 + 1, min(frame_height, region.y2))
+        cv2.rectangle(overlay, (x1, y1), (x2 - 1, y2 - 1), (0, 165, 255), 3)
+    if regions:
+        annotated = cv2.addWeighted(overlay, 0.65, frame, 0.35, 0.0)
+
+    for region in regions:
+        x1 = max(0, min(frame_width - 1, region.x1))
+        y1 = max(0, min(frame_height - 1, region.y1))
+        cv2.putText(
+            annotated,
+            "Motion",
+            (x1, max(24, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 0),
+            4,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            annotated,
+            "Motion",
+            (x1, max(24, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 165, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    return annotated
+
+
+def extract_frame(
     video_path: Path,
-    detection: ObjectDetection,
-) -> bytes:
+    timestamp_seconds: float,
+) -> np.ndarray:
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise ValueError(f"OpenCV could not open video: {video_path}")
     try:
-        capture.set(cv2.CAP_PROP_POS_MSEC, detection.timestamp_seconds * 1000)
+        capture.set(cv2.CAP_PROP_POS_MSEC, max(0.0, timestamp_seconds) * 1000)
         ok, frame = capture.read()
         if not ok:
             raise ValueError(
-                f"Could not read detection frame at {detection.timestamp_seconds:.3f}s "
-                f"from {video_path}"
+                f"Could not read frame at {timestamp_seconds:.3f}s from {video_path}"
             )
+        return frame
     finally:
         capture.release()
 
-    annotated = draw_detections(frame, (detection,))
+
+def encode_jpeg(
+    frame: np.ndarray,
+    quality: int = 85,
+) -> bytes:
     ok, encoded = cv2.imencode(
         ".jpg",
-        annotated,
-        [cv2.IMWRITE_JPEG_QUALITY, 85],
+        frame,
+        [cv2.IMWRITE_JPEG_QUALITY, quality],
     )
     if not ok:
-        raise RuntimeError("OpenCV failed to encode the Discord detection snapshot")
+        raise RuntimeError("OpenCV failed to encode JPEG image")
     return encoded.tobytes()
+
+
+def detection_snapshot(
+    video_path: Path,
+    detection: ObjectDetection,
+    annotate: bool = True,
+) -> bytes:
+    frame = extract_frame(video_path, detection.timestamp_seconds)
+    output = draw_detections(frame, (detection,)) if annotate else frame
+    return encode_jpeg(output, quality=85)

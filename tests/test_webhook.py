@@ -120,6 +120,92 @@ def test_send_embed_uploads_detection_snapshot(monkeypatch):
     assert b"fake-jpeg-data" in captured["data"]
 
 
+def test_send_embed_posts_video_after_embed(tmp_path, monkeypatch):
+    captured = []
+
+    class Response:
+        status = 204
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def fake_urlopen(request, timeout):
+        captured.append(
+            {
+                "content_type": request.get_header("Content-type"),
+                "data": request.data,
+            }
+        )
+        return Response()
+
+    video_path = tmp_path / "motion.mp4"
+    video_path.write_bytes(b"fake-mp4-data")
+    monkeypatch.setattr("haxdetector.webhook.urllib.request.urlopen", fake_urlopen)
+
+    send_embed(
+        "https://discord.example/webhook",
+        "Motion detected",
+        [("Motion type", "Person", True)],
+        color=0xED4245,
+        image_attachment=b"fake-jpeg-data",
+        video_attachment=video_path,
+        mention_user_id="123456789012345678",
+    )
+
+    assert len(captured) == 2
+    embed_request, video_request = captured
+    assert embed_request["content_type"].startswith("multipart/form-data; boundary=")
+    assert b'url": "attachment://detection.jpg"' in embed_request["data"]
+    assert b'name="files[0]"; filename="detection.jpg"' in embed_request["data"]
+    assert b"fake-jpeg-data" in embed_request["data"]
+    assert b"<@123456789012345678>" in embed_request["data"]
+    assert b"motion.mp4" not in embed_request["data"]
+
+    assert video_request["content_type"].startswith("multipart/form-data; boundary=")
+    assert b'filename="motion.mp4"' in video_request["data"]
+    assert b"fake-mp4-data" in video_request["data"]
+    assert b"Motion clip" in video_request["data"]
+    assert b"123456789012345678" not in video_request["data"]
+
+
+def test_video_follow_up_failure_does_not_resend_embed(monkeypatch, tmp_path, caplog):
+    calls = 0
+
+    class Response:
+        status = 204
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def fake_urlopen(_request, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("video upload failed")
+        return Response()
+
+    video_path = tmp_path / "motion.mp4"
+    video_path.write_bytes(b"fake-mp4-data")
+    monkeypatch.setattr("haxdetector.webhook.urllib.request.urlopen", fake_urlopen)
+
+    send_embed(
+        "https://discord.example/webhook",
+        "Motion detected",
+        [("Motion type", "Person", True)],
+        color=0xED4245,
+        video_attachment=video_path,
+    )
+
+    assert calls == 2
+    assert "embed sent, but motion video upload failed" in caplog.text
+
+
 def test_send_embed_reports_discord_error_body_without_webhook_url(
     monkeypatch,
 ):

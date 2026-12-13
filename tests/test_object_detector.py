@@ -5,7 +5,12 @@ import time
 import numpy as np
 import pytest
 
-from haxdetector.object_detector import YoloXDetector
+from haxdetector.models import MotionRegion, ObjectDetection
+from haxdetector.object_detector import (
+    YoloXDetector,
+    draw_detections,
+    draw_motion_regions,
+)
 
 
 class FakeNet:
@@ -87,7 +92,7 @@ def test_yolox_uses_per_call_confidence_threshold(tmp_path, monkeypatch):
     assert detector.detect(frame, 0.0, confidence_threshold=0.95) == ()
 
 
-def test_yolox_preprocesses_frame_as_rgb_without_normalizing(tmp_path, monkeypatch):
+def test_yolox_preserves_bgr_channels_without_normalizing(tmp_path, monkeypatch):
     model_path = tmp_path / "model.onnx"
     model_path.write_bytes(b"model")
     net = FakeNet()
@@ -101,7 +106,27 @@ def test_yolox_preprocesses_frame_as_rgb_without_normalizing(tmp_path, monkeypat
 
     detector.detect(frame, 0.0)
 
-    assert tuple(net.input[0, :, 0, 0]) == (255.0, 0.0, 0.0)
+    assert tuple(net.input[0, :, 0, 0]) == (0.0, 0.0, 255.0)
+
+
+def test_draw_motion_regions_marks_the_detected_area():
+    frame = np.full((100, 100, 3), (40, 80, 120), dtype=np.uint8)
+    region = MotionRegion(1.0, 10, 20, 50, 60, 100, 100)
+
+    annotated = draw_motion_regions(frame, (region,))
+
+    assert np.allclose(annotated[59, 49], (14, 135, 208), atol=1)
+    assert tuple(frame[59, 49]) == (40, 80, 120)
+
+
+def test_draw_object_boxes_are_semitransparent_and_keep_labels():
+    frame = np.full((100, 100, 3), (40, 80, 120), dtype=np.uint8)
+    detection = ObjectDetection(1.0, "person", 0.9, 10, 20, 50, 60, 100, 100)
+
+    annotated = draw_detections(frame, (detection,))
+
+    assert np.allclose(annotated[20, 10], (14, 194, 42), atol=1)
+    assert tuple(frame[20, 10]) == (40, 80, 120)
 
 
 def test_yolox_serializes_shared_network_inference(tmp_path, monkeypatch):

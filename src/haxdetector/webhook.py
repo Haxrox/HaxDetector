@@ -1,10 +1,13 @@
 import json
+import logging
 import shutil
 import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Iterable
+
+logger = logging.getLogger(__name__)
 
 
 def human_bytes(value: int) -> str:
@@ -33,6 +36,7 @@ def send_embed(
     image_attachment: bytes | None = None,
     timeout: float = 10.0,
     mention_user_id: str | None = None,
+    video_attachment: Path | None = None,
 ) -> None:
     embed = {
         "title": title,
@@ -51,32 +55,63 @@ def send_embed(
     }
     if mention_user_id:
         payload["content"] = f"<@{mention_user_id}>"
-    if image_attachment is None:
+    attachments: list[tuple[str, str, bytes]] = []
+    if image_attachment is not None:
+        attachments.append(("detection.jpg", "image/jpeg", image_attachment))
+    if image_attachment is not None:
+        embed["image"] = {"url": "attachment://detection.jpg"}
+
+    _post_webhook(webhook_url, payload, attachments, timeout)
+
+    if video_attachment is not None:
+        try:
+            _post_webhook(
+                webhook_url,
+                {
+                    "content": "Motion clip",
+                    "allowed_mentions": {"parse": [], "users": []},
+                },
+                [("motion.mp4", "video/mp4", video_attachment.read_bytes())],
+                timeout,
+            )
+        except Exception as error:
+            logger.warning("Discord embed sent, but motion video upload failed: %s", error)
+
+
+def _post_webhook(
+    webhook_url: str,
+    payload: dict[str, object],
+    attachments: list[tuple[str, str, bytes]],
+    timeout: float,
+) -> None:
+    if not attachments:
         data = json.dumps(payload).encode("utf-8")
         content_type = "application/json"
     else:
-        filename = "detection.jpg"
-        embed["image"] = {"url": f"attachment://{filename}"}
         boundary = f"HaxDetector{uuid.uuid4().hex}"
         separator = f"--{boundary}\r\n".encode("ascii")
-        data = b"".join(
-            (
-                separator,
-                b'Content-Disposition: form-data; name="payload_json"\r\n',
-                b"Content-Type: application/json\r\n\r\n",
-                json.dumps(payload).encode("utf-8"),
-                b"\r\n",
-                separator,
-                (
-                    'Content-Disposition: form-data; name="files[0]"; '
-                    f'filename="{filename}"\r\n'
-                ).encode("ascii"),
-                b"Content-Type: image/jpeg\r\n\r\n",
-                image_attachment,
-                b"\r\n",
-                f"--{boundary}--\r\n".encode("ascii"),
+        parts = [
+            separator,
+            b'Content-Disposition: form-data; name="payload_json"\r\n',
+            b"Content-Type: application/json\r\n\r\n",
+            json.dumps(payload).encode("utf-8"),
+            b"\r\n",
+        ]
+        for index, (filename, mime_type, file_bytes) in enumerate(attachments):
+            parts.extend(
+                [
+                    separator,
+                    (
+                        f'Content-Disposition: form-data; name="files[{index}]"; '
+                        f'filename="{filename}"\r\n'
+                    ).encode("ascii"),
+                    f"Content-Type: {mime_type}\r\n\r\n".encode("ascii"),
+                    file_bytes,
+                    b"\r\n",
+                ]
             )
-        )
+        parts.append(f"--{boundary}--\r\n".encode("ascii"))
+        data = b"".join(parts)
         content_type = f"multipart/form-data; boundary={boundary}"
 
     request = urllib.request.Request(
