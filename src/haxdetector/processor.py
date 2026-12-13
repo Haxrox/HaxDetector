@@ -76,6 +76,7 @@ def _encode_discord_clip(
     ffmpeg: str,
     object_sample_fps: float,
     target_timestamp_seconds: float | None = None,
+    motion_sample_fps: float = 6.0,
 ) -> tuple[Path, float, int] | None:
     clip_bounds_start = max(0.0, window.event_start_seconds - 0.5)
     clip_bounds_end = min(duration_seconds, window.event_end_seconds + 0.5)
@@ -123,9 +124,9 @@ def _encode_discord_clip(
             clip_end,
             ffmpeg,
             clip_detections,
-            max(1.0, 2.0 / object_sample_fps),
+            1.0 / object_sample_fps,
             clip_regions,
-            min(1.0, max(0.25, clip_duration / max(1, len(clip_regions)))),
+            1.0 / motion_sample_fps,
             max_width,
             crf,
         )
@@ -366,16 +367,9 @@ def process_video(
                 window.clip_end_seconds,
                 ffmpeg,
                 clip_detections,
-                max(1.0, 2.0 / object_sample_fps),
+                1.0 / object_sample_fps,
                 clip_motion_regions,
-                min(
-                    2.0,
-                    max(
-                        0.5,
-                        (window.clip_end_seconds - window.clip_start_seconds)
-                        / max(1, len(clip_motion_regions)),
-                    ),
-                ),
+                1.0 / detector_config.sample_fps,
             )
         if not suppress_clip:
             output_paths.append(destination)
@@ -497,6 +491,7 @@ def process_video(
                     ffmpeg,
                     object_sample_fps,
                     keyframe_ts,
+                    detector_config.sample_fps,
                 )
                 if clip_result is not None:
                     video_attachment, clip_duration, clip_size = clip_result

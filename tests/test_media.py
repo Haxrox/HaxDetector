@@ -35,8 +35,8 @@ def test_extract_clip_uses_source_timestamps_translucent_boxes_and_labels(
     )
 
     filters = captured["command"][captured["command"].index("-vf") + 1]
-    assert "between(t\\,10.250\\,11.000)" in filters
-    assert "between(t\\,10.500\\,11.750)" in filters
+    assert "gte(t\\,10.250)*lt(t\\,11.000)" in filters
+    assert "gte(t\\,10.500)*lt(t\\,11.750)" in filters
     assert "color=lime@0.35:t=5" in filters
     assert "drawtext=text='person 90%'" in filters
     assert "fontcolor=white@0.75" in filters

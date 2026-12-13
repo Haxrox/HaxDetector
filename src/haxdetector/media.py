@@ -103,9 +103,9 @@ def extract_clip(
     end_seconds: float,
     ffmpeg: str = "ffmpeg",
     detections: tuple[ObjectDetection, ...] = (),
-    object_hold_seconds: float = 0.75,
+    object_hold_seconds: float = 0.5,
     motion_regions: tuple[MotionRegion, ...] = (),
-    motion_hold_seconds: float = 0.5,
+    motion_hold_seconds: float = 1.0 / 6.0,
     max_width: int | None = None,
     crf: int = 22,
 ) -> None:
@@ -123,9 +123,7 @@ def extract_clip(
         visible_end = min(end_seconds, detection.timestamp_seconds + object_hold_seconds)
         if visible_end <= visible_start:
             continue
-        enabled = (
-            f"'between(t\\,{visible_start:.3f}\\,{visible_end:.3f})'"
-        )
+        enabled = f"'gte(t\\,{visible_start:.3f})*lt(t\\,{visible_end:.3f})'"
         box_width = max(1, detection.x2 - detection.x1)
         box_height = max(1, detection.y2 - detection.y1)
         label = f"{detection.label} {detection.confidence:.0%}"
@@ -153,7 +151,7 @@ def extract_clip(
         visible_end = min(end_seconds, region.timestamp_seconds + motion_hold_seconds)
         if visible_end <= visible_start:
             continue
-        enabled = f"'between(t\\,{visible_start:.3f}\\,{visible_end:.3f})'"
+        enabled = f"'gte(t\\,{visible_start:.3f})*lt(t\\,{visible_end:.3f})'"
         box_width = max(1, region.x2 - region.x1)
         box_height = max(1, region.y2 - region.y1)
         reference_width = max_width if max_width is not None and max_width > 0 else 1280
