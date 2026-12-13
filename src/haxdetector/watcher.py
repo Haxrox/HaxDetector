@@ -94,6 +94,11 @@ class DirectoryWatcher:
                 object_classes=(
                     item.object_classes if isinstance(item, InputDirectory) else None
                 ),
+                ignored_motion_types=(
+                    item.ignored_motion_types
+                    if isinstance(item, InputDirectory)
+                    else ()
+                ),
             )
             for item in input_roots
         )
@@ -186,6 +191,7 @@ class DirectoryWatcher:
             input_webhook_url=input_config.webhook_url,
             object_confidence_threshold=object_confidence_threshold,
             object_classes=input_config.object_classes,
+            ignored_motion_types=input_config.ignored_motion_types,
             discord_user_id=self.discord_user_id,
             vlm_config=self.vlm_config,
         )

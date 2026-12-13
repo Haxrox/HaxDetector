@@ -24,6 +24,7 @@ def test_config_loads_input_directory_metadata(tmp_path):
                         "webhook": "https://example.test/source-one",
                         "motion_threshold": 0.012,
                         "object_classes": ["person", "car"],
+                        "ignored_motion_types": ["lighting_shadow"],
                     },
                     {
                         "dir": "/inputs/Source Two",
@@ -36,6 +37,7 @@ def test_config_loads_input_directory_metadata(tmp_path):
                 "object_confidence_threshold": 0.9,
                 "default_webhook_url": "https://example.test/default",
                 "discord_user_id": "123456789012345678",
+                "vlm": {"ignored_motion_types": ["foliage_wind"]},
             }
         ),
         encoding="utf-8",
@@ -48,6 +50,7 @@ def test_config_loads_input_directory_metadata(tmp_path):
         "webhook": "https://example.test/source-one",
         "motion_threshold": 0.012,
         "object_classes": ["person", "car"],
+        "ignored_motion_types": ["lighting_shadow"],
     }
     assert config["input_dirs"][1] == {
         "dir": "/inputs/Source Two",
@@ -59,6 +62,7 @@ def test_config_loads_input_directory_metadata(tmp_path):
     assert config["object_confidence_threshold"] == 0.9
     assert config["default_webhook_url"] == "https://example.test/default"
     assert config["discord_user_id"] == "123456789012345678"
+    assert config["vlm"]["ignored_motion_types"] == ["foliage_wind"]
 
 
 def test_example_config_is_valid():
@@ -129,6 +133,30 @@ def test_config_rejects_invalid_detection_thresholds(
                 ]
             },
             "contains unknown COCO class",
+        ),
+        (
+            {
+                "input_dirs": [
+                    {"dir": "/inputs/source", "ignored_motion_types": "foliage_wind"}
+                ]
+            },
+            "ignored_motion_types must be a list",
+        ),
+        (
+            {
+                "input_dirs": [
+                    {"dir": "/inputs/source", "ignored_motion_types": ["alien"]}
+                ]
+            },
+            "contains unknown motion type",
+        ),
+        (
+            {"vlm": {"ignored_motion_types": "foliage_wind"}},
+            "vlm.ignored_motion_types must be a list",
+        ),
+        (
+            {"vlm": {"ignored_motion_types": ["alien"]}},
+            "vlm.ignored_motion_types contains unknown motion type",
         ),
         ({"discord_user_id": "not-a-number"}, "discord_user_id must be"),
         ({"discord_user_id": True}, "discord_user_id must be"),
@@ -219,6 +247,7 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
                         "motion_threshold": 0.04,
                         "object_confidence_threshold": 0.99,
                         "object_classes": ["person", "car"],
+                        "ignored_motion_types": ["lighting_shadow"],
                     },
                     {"dir": "Source Two"},
                 ],
@@ -226,6 +255,7 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
                 "object_confidence_threshold": 0.87,
                 "default_webhook_url": "https://example.test/default",
                 "discord_user_id": "123456789012345678",
+                "vlm": {"ignored_motion_types": ["foliage_wind"]},
             }
         ),
         encoding="utf-8",
@@ -246,6 +276,7 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
             captured["include_snapshot"] = kwargs["include_snapshot"]
             captured["detector_config"] = args[3]
             captured["discord_user_id"] = kwargs["discord_user_id"]
+            captured["vlm_config"] = kwargs["vlm_config"]
 
         def scan_once(self, force_ready):
             captured["force_ready"] = force_ready
@@ -264,11 +295,13 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
     assert captured["args"][0][0].motion_threshold == 0.04
     assert captured["args"][0][0].object_confidence_threshold == 0.99
     assert captured["args"][0][0].object_classes == ("person", "car")
+    assert captured["args"][0][0].ignored_motion_types == ("lighting_shadow",)
     assert captured["args"][1] == tmp_path / "Motion"
     assert captured["max_workers"] is None
     assert captured["include_snapshot"]
     assert captured["detector_config"].motion_threshold == 0.012
     assert captured["discord_user_id"] == "123456789012345678"
+    assert captured["vlm_config"].ignored_motion_types == ("foliage_wind",)
     assert captured["force_ready"]
 
     assert cli.main(

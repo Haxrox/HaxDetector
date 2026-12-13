@@ -36,7 +36,8 @@
     "max_image_width": 960,
     "fail_open": false,
     "verify_unclassified_motion": true,
-    "suppress_false_positives": true
+    "suppress_false_positives": true,
+    "ignored_motion_types": ["foliage_wind"]
   },
   "include_snapshot": true,
   "motion_threshold": 0.003,

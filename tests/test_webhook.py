@@ -26,7 +26,9 @@ def test_send_embed_posts_discord_embed(monkeypatch):
     captured = {}
 
     class Response:
-        status = 204
+        def __init__(self, status=204, body=b""):
+            self.status = status
+            self.body = body
 
         def __enter__(self):
             return self
@@ -124,7 +126,9 @@ def test_send_embed_posts_video_after_embed(tmp_path, monkeypatch):
     captured = []
 
     class Response:
-        status = 204
+        def __init__(self, status=204, body=b""):
+            self.status = status
+            self.body = body
 
         def __enter__(self):
             return self
@@ -132,13 +136,20 @@ def test_send_embed_posts_video_after_embed(tmp_path, monkeypatch):
         def __exit__(self, *_args):
             return None
 
+        def read(self):
+            return self.body
+
     def fake_urlopen(request, timeout):
         captured.append(
             {
                 "content_type": request.get_header("Content-type"),
                 "data": request.data,
+                "method": request.get_method(),
+                "url": request.full_url,
             }
         )
+        if len(captured) == 1:
+            return Response(200, b'{"id":"123456789012345678"}')
         return Response()
 
     video_path = tmp_path / "motion.mp4"
@@ -158,6 +169,7 @@ def test_send_embed_posts_video_after_embed(tmp_path, monkeypatch):
     assert len(captured) == 2
     embed_request, video_request = captured
     assert embed_request["content_type"].startswith("multipart/form-data; boundary=")
+    assert "wait=true" in embed_request["url"]
     assert b'url": "attachment://detection.jpg"' in embed_request["data"]
     assert b'name="files[0]"; filename="detection.jpg"' in embed_request["data"]
     assert b"fake-jpeg-data" in embed_request["data"]
@@ -169,13 +181,16 @@ def test_send_embed_posts_video_after_embed(tmp_path, monkeypatch):
     assert b"fake-mp4-data" in video_request["data"]
     assert b"Motion clip" in video_request["data"]
     assert b"123456789012345678" not in video_request["data"]
+    assert video_request["method"] == "POST"
 
 
-def test_video_follow_up_failure_does_not_resend_embed(monkeypatch, tmp_path, caplog):
-    calls = 0
+def test_video_follow_up_failure_removes_unmatched_embed(monkeypatch, tmp_path, caplog):
+    calls = []
 
     class Response:
-        status = 204
+        def __init__(self, status=204, body=b""):
+            self.status = status
+            self.body = body
 
         def __enter__(self):
             return self
@@ -183,27 +198,35 @@ def test_video_follow_up_failure_does_not_resend_embed(monkeypatch, tmp_path, ca
         def __exit__(self, *_args):
             return None
 
-    def fake_urlopen(_request, timeout):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
+        def read(self):
+            return self.body
+
+    def fake_urlopen(request, timeout):
+        calls.append((request.get_method(), request.full_url))
+        if request.get_method() == "DELETE":
+            return Response()
+        if len([method for method, _url in calls if method == "POST"]) == 2:
             raise RuntimeError("video upload failed")
+        if "wait=true" in request.full_url:
+            return Response(200, b'{"id":"123456789012345678"}')
         return Response()
 
     video_path = tmp_path / "motion.mp4"
     video_path.write_bytes(b"fake-mp4-data")
     monkeypatch.setattr("haxdetector.webhook.urllib.request.urlopen", fake_urlopen)
 
-    send_embed(
-        "https://discord.example/webhook",
-        "Motion detected",
-        [("Motion type", "Person", True)],
-        color=0xED4245,
-        video_attachment=video_path,
-    )
+    with pytest.raises(RuntimeError, match="motion video upload failed"):
+        send_embed(
+            "https://discord.example/webhook",
+            "Motion detected",
+            [("Motion type", "Person", True)],
+            color=0xED4245,
+            video_attachment=video_path,
+        )
 
-    assert calls == 2
-    assert "embed sent, but motion video upload failed" in caplog.text
+    assert [method for method, _url in calls] == ["POST", "POST", "DELETE"]
+    assert calls[-1][1].endswith("/messages/123456789012345678")
+    assert "removed the unmatched Discord embed" in caplog.text
 
 
 def test_send_embed_reports_discord_error_body_without_webhook_url(

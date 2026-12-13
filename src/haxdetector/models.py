@@ -61,6 +61,7 @@ class InputDirectory:
     motion_threshold: float | None = None
     object_confidence_threshold: float | None = None
     object_classes: tuple[str, ...] | None = None
+    ignored_motion_types: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class VlmConfig:
     fail_open: bool = False
     verify_unclassified_motion: bool = True
     suppress_false_positives: bool = True
+    ignored_motion_types: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

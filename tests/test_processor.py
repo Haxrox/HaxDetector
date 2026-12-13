@@ -15,12 +15,15 @@ from haxdetector.models import (
 import haxdetector.processor as processor
 
 
-def _source_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
-    source_root = tmp_path / "input" / "Source One"
+def _source_tree(
+    tmp_path: Path,
+    input_name: str = "Source One",
+) -> tuple[Path, Path, Path]:
+    source_root = tmp_path / "input" / input_name
     source = source_root / "2026-07-19" / "Source One-00-28-01.mp4"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"untouched source")
-    motion_root = tmp_path / "motion" / "Source One"
+    motion_root = tmp_path / "motion" / input_name
     return source_root, source, motion_root
 
 
@@ -172,7 +175,7 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
     assert archive_calls[0][3][3] == motion_regions
 
 
-def test_false_positive_sends_embed_and_clip_without_ping_or_archive(
+def test_camera_noise_sends_embed_and_discord_clip_without_ping_or_archive(
     tmp_path, monkeypatch
 ):
     source_root, source, motion_root = _source_tree(tmp_path)
@@ -194,8 +197,8 @@ def test_false_positive_sends_embed_and_clip_without_ping_or_archive(
         "classify_motion_frame",
         lambda *_args, **_kwargs: VlmClassification(
             False,
-            "foliage_wind",
-            "Wind moves the bushes.",
+            "camera_noise",
+            "Rain creates movement near the lens.",
         ),
     )
 
@@ -218,11 +221,183 @@ def test_false_positive_sends_embed_and_clip_without_ping_or_archive(
     assert message["video_exists_during_send"]
     assert not message["kwargs"]["video_attachment"].exists()
     fields = _field_values(message)
-    assert fields["Motion type"] == "Foliage Wind"
-    assert fields["AI summary"] == "Wind moves the bushes."
+    assert fields["Motion type"] == "Camera Noise"
+    assert fields["AI summary"] == "Rain creates movement near the lens."
     assert fields["Output clip"] == "Clip saving suppressed for unconfirmed motion"
     assert "motion at +65.0s: (10,20)-(50,60)" in fields["Bounding boxes"]
     assert not any(call[0].parent == motion_root for call in extract_calls)
+
+
+def test_foliage_wind_is_ignored_for_all_cameras(tmp_path, monkeypatch):
+    source_root, source, motion_root = _source_tree(tmp_path)
+    sent = []
+    extract_calls = _install_video_tools(monkeypatch, sent)
+    monkeypatch.setattr(
+        processor,
+        "analyze_video",
+        lambda *_args: VideoAnalysis(
+            300.0,
+            0.01,
+            (MotionEvent(100.0, 110.0, 0.01, 105.0),),
+        ),
+    )
+    monkeypatch.setattr(
+        processor,
+        "classify_motion_frame",
+        lambda *_args, **_kwargs: VlmClassification(
+            False,
+            "foliage_wind",
+            "Wind moves the bushes.",
+        ),
+    )
+
+    clips = processor.process_video(
+        source_root,
+        motion_root,
+        source,
+        DetectorConfig(),
+        "https://example.test/motion",
+        vlm_config=VlmConfig(
+            enabled=True,
+            suppress_false_positives=False,
+            ignored_motion_types=("foliage_wind",),
+        ),
+    )
+
+    assert clips == ()
+    assert sent == []
+    assert extract_calls == []
+    assert not tuple(motion_root.rglob("*.mp4"))
+
+
+def test_lighting_shadow_is_ignored_for_garage_camera(tmp_path, monkeypatch):
+    source_root, source, motion_root = _source_tree(
+        tmp_path,
+        "Essential Spotlight - Garage",
+    )
+    sent = []
+    extract_calls = _install_video_tools(monkeypatch, sent)
+    monkeypatch.setattr(
+        processor,
+        "analyze_video",
+        lambda *_args: VideoAnalysis(
+            300.0,
+            0.01,
+            (MotionEvent(100.0, 110.0, 0.01, 105.0),),
+        ),
+    )
+    monkeypatch.setattr(
+        processor,
+        "classify_motion_frame",
+        lambda *_args, **_kwargs: VlmClassification(
+            False,
+            "lighting_shadow",
+            "A moving shadow crosses the garage floor.",
+        ),
+    )
+
+    clips = processor.process_video(
+        source_root,
+        motion_root,
+        source,
+        DetectorConfig(),
+        "https://example.test/motion",
+        ignored_motion_types=("lighting_shadow",),
+        vlm_config=VlmConfig(
+            enabled=True,
+            suppress_false_positives=False,
+            ignored_motion_types=("foliage_wind",),
+        ),
+    )
+
+    assert clips == ()
+    assert sent == []
+    assert extract_calls == []
+    assert not tuple(motion_root.rglob("*.mp4"))
+
+
+def test_unclassified_motion_saves_local_and_discord_clips_without_ping(
+    tmp_path,
+    monkeypatch,
+):
+    source_root, source, motion_root = _source_tree(tmp_path)
+    sent = []
+    monkeypatch.setattr(
+        processor,
+        "analyze_video",
+        lambda *_args: VideoAnalysis(
+            300.0,
+            0.01,
+            (MotionEvent(100.0, 110.0, 0.01, 105.0),),
+        ),
+    )
+    _install_video_tools(monkeypatch, sent)
+    monkeypatch.setattr(
+        processor,
+        "classify_motion_frame",
+        lambda *_args, **_kwargs: VlmClassification(
+            False,
+            "unverified",
+            "VLM verification unavailable.",
+        ),
+    )
+
+    clips = processor.process_video(
+        source_root,
+        motion_root,
+        source,
+        DetectorConfig(),
+        "https://example.test/motion",
+        discord_user_id="123456789012345678",
+        vlm_config=VlmConfig(enabled=True, suppress_false_positives=True),
+    )
+
+    assert len(clips) == 1
+    assert clips[0].is_file()
+    assert len(sent) == 1
+    message = sent[0]
+    assert message["args"][1] == "Motion detected (unconfirmed)"
+    assert message["kwargs"]["mention_user_id"] is None
+    assert message["video_exists_during_send"]
+    assert _field_values(message)["Motion type"] == "Unverified"
+    assert _field_values(message)["Output clip"] != "Clip saving suppressed for unconfirmed motion"
+
+
+def test_discord_embed_is_skipped_when_motion_clip_cannot_be_encoded(
+    tmp_path,
+    monkeypatch,
+):
+    source_root, source, motion_root = _source_tree(tmp_path)
+    sent = []
+    _install_video_tools(monkeypatch, sent)
+    monkeypatch.setattr(
+        processor,
+        "analyze_video",
+        lambda *_args: VideoAnalysis(
+            300.0,
+            0.01,
+            (MotionEvent(100.0, 110.0, 0.01, 105.0),),
+        ),
+    )
+    monkeypatch.setattr(
+        processor,
+        "classify_motion_frame",
+        lambda *_args, **_kwargs: VlmClassification(True, "person", "A person."),
+    )
+    monkeypatch.setattr(processor, "_encode_discord_clip", lambda *_args: None)
+
+    clips = processor.process_video(
+        source_root,
+        motion_root,
+        source,
+        DetectorConfig(),
+        "https://example.test/motion",
+        vlm_config=VlmConfig(enabled=True),
+    )
+
+    assert len(clips) == 1
+    assert clips[0].is_file()
+    assert sent == []
 
 
 def test_discord_clip_duration_is_adjusted_to_fit_attachment_budget(
@@ -234,7 +409,7 @@ def test_discord_clip_duration_is_adjusted_to_fit_attachment_budget(
 
     def fake_extract(_source, destination, start, end, *args):
         duration = end - start
-        calls.append((duration, args[-2], args[-1]))
+        calls.append((start, end, args[-2], args[-1]))
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(b"x" * int(duration * 700_000))
 
@@ -260,6 +435,7 @@ def test_discord_clip_duration_is_adjusted_to_fit_attachment_budget(
         motion_regions=(),
         ffmpeg="ffmpeg",
         object_sample_fps=2.0,
+        target_timestamp_seconds=80.0,
     )
 
     assert result is not None
@@ -268,7 +444,9 @@ def test_discord_clip_duration_is_adjusted_to_fit_attachment_budget(
     assert 3.0 < duration < processor.DISCORD_CLIP_MAX_SECONDS
     assert size <= processor.DISCORD_CLIP_MAX_BYTES
     assert size > processor.DISCORD_CLIP_MAX_BYTES * 0.75
-    assert any(width == 1280 and crf == 28 for _, width, crf in calls)
+    assert all(start <= 80.0 <= end for start, end, _, _ in calls)
+    assert calls[0][:2] == (78.5, 81.5)
+    assert any(width == 1280 and crf == 28 for _, _, width, crf in calls)
 
 
 def test_each_motion_window_gets_a_separate_embed(tmp_path, monkeypatch):

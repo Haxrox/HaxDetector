@@ -75,33 +75,52 @@ def _encode_discord_clip(
     motion_regions: tuple[MotionRegion, ...],
     ffmpeg: str,
     object_sample_fps: float,
+    target_timestamp_seconds: float | None = None,
 ) -> tuple[Path, float, int] | None:
-    clip_start = max(0.0, window.event_start_seconds - 0.5)
-    clip_end = min(duration_seconds, window.event_end_seconds + 0.5)
+    clip_bounds_start = max(0.0, window.event_start_seconds - 0.5)
+    clip_bounds_end = min(duration_seconds, window.event_end_seconds + 0.5)
     maximum_duration = min(
         DISCORD_CLIP_MAX_SECONDS,
-        max(0.0, clip_end - clip_start),
+        max(0.0, clip_bounds_end - clip_bounds_start),
     )
     if maximum_duration <= 0.0:
         return None
 
+    target_timestamp = (
+        window.peak_timestamp_seconds
+        if target_timestamp_seconds is None
+        else target_timestamp_seconds
+    )
+    target_timestamp = min(
+        max(target_timestamp, clip_bounds_start),
+        clip_bounds_end,
+    )
+
+    def clip_interval(clip_duration: float) -> tuple[float, float]:
+        clip_duration = min(clip_duration, maximum_duration)
+        start = min(
+            max(target_timestamp - clip_duration / 2, clip_bounds_start),
+            clip_bounds_end - clip_duration,
+        )
+        return start, start + clip_duration
+
     def encode(path: Path, clip_duration: float, max_width: int, crf: int) -> int:
-        end_seconds = min(clip_end, clip_start + clip_duration)
+        clip_start, clip_end = clip_interval(clip_duration)
         clip_detections = tuple(
             detection
             for detection in detections
-            if clip_start <= detection.timestamp_seconds <= end_seconds
+            if clip_start <= detection.timestamp_seconds <= clip_end
         )
         clip_regions = _select_motion_regions(
             motion_regions,
             clip_start,
-            end_seconds,
+            clip_end,
         )
         extract_clip(
             source,
             path,
             clip_start,
-            end_seconds,
+            clip_end,
             ffmpeg,
             clip_detections,
             1.0 / object_sample_fps,
@@ -199,6 +218,7 @@ def process_video(
     input_webhook_url: str | None = None,
     object_confidence_threshold: float | None = None,
     object_classes: tuple[str, ...] | None = None,
+    ignored_motion_types: tuple[str, ...] = (),
     vlm_config: VlmConfig | None = None,
 ) -> tuple[Path, ...]:
     if object_sample_fps <= 0:
@@ -286,11 +306,30 @@ def process_video(
                     stage1_hint=object_summary if best_detection is not None else None,
                 )
 
-        unconfirmed = vlm_result is not None and not vlm_result.confirmed
+        ignored_types = set(ignored_motion_types)
+        if vlm_config is not None:
+            ignored_types.update(vlm_config.ignored_motion_types)
+        if vlm_result is not None and vlm_result.motion_type in ignored_types:
+            logger.info(
+                "Ignoring motion window for %s (type=%s is suppressed for this camera)",
+                source,
+                vlm_result.motion_type,
+            )
+            continue
+
+        is_important_motion = (
+            vlm_result is not None
+            and vlm_result.confirmed
+            and vlm_result.motion_type in IMPORTANT_MOTION_TYPES
+        )
+        is_unclassified = (
+            vlm_result is None or vlm_result.motion_type == "unverified"
+        )
         suppress_clip = (
             vlm_config is not None
             and vlm_config.suppress_false_positives
-            and unconfirmed
+            and not is_important_motion
+            and not is_unclassified
         )
 
         event_time = source_start + timedelta(seconds=window.event_start_seconds)
@@ -445,11 +484,6 @@ def process_video(
             ]
         )
 
-        is_important_motion = (
-            vlm_result is not None
-            and vlm_result.confirmed
-            and vlm_result.motion_type in IMPORTANT_MOTION_TYPES
-        )
         with tempfile.TemporaryDirectory(prefix="haxdetector-discord-") as temp_dir:
             video_attachment: Path | None = None
             try:
@@ -462,6 +496,7 @@ def process_video(
                     analysis.motion_regions,
                     ffmpeg,
                     object_sample_fps,
+                    keyframe_ts,
                 )
                 if clip_result is not None:
                     video_attachment, clip_duration, clip_size = clip_result
@@ -472,8 +507,6 @@ def process_video(
                             True,
                         )
                     )
-                else:
-                    fields.append(("Discord motion clip", "Could not fit under upload limit", True))
             except Exception as error:
                 logger.warning(
                     "Could not prepare Discord motion clip for %s window %d: %s",
@@ -481,7 +514,13 @@ def process_video(
                     index,
                     error,
                 )
-                fields.append(("Discord motion clip", "Clip encoding failed", True))
+            if video_attachment is None:
+                logger.error(
+                    "Skipping Discord embed for %s window %d because no motion clip was available",
+                    source,
+                    index,
+                )
+                continue
 
             send_embed(
                 webhook_url,

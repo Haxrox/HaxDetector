@@ -14,6 +14,7 @@ from haxdetector.object_detector import (
     load_object_detector,
 )
 from haxdetector.state import StateStore
+from haxdetector.vlm import MOTION_TYPES
 from haxdetector.watcher import DirectoryWatcher
 
 
@@ -152,7 +153,7 @@ def load_config(path: Path) -> dict[str, Any]:
     input_numeric_keys = {"motion_threshold", "object_confidence_threshold"}
     allowed_input_keys = {
         "dir", "webhook", "motion_threshold", "object_confidence_threshold",
-        "object_classes",
+        "object_classes", "ignored_motion_types",
     }
     for index, item in enumerate(input_dirs or []):
         unknown_input_keys = set(item) - allowed_input_keys
@@ -184,6 +185,21 @@ def load_config(path: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"input_dirs[{index}].object_classes contains unknown COCO class(es): "
                     + ", ".join(sorted(unknown_classes))
+                )
+        ignored_types = item.get("ignored_motion_types")
+        if ignored_types is not None:
+            if (
+                not isinstance(ignored_types, list)
+                or any(not isinstance(value, str) or not value for value in ignored_types)
+            ):
+                raise ValueError(
+                    f"input_dirs[{index}].ignored_motion_types must be a list of motion types"
+                )
+            unknown_types = set(ignored_types) - MOTION_TYPES
+            if unknown_types:
+                raise ValueError(
+                    f"input_dirs[{index}].ignored_motion_types contains unknown motion type(s): "
+                    + ", ".join(sorted(unknown_types))
                 )
         for key in input_numeric_keys:
             value = item.get(key)
@@ -326,10 +342,24 @@ def load_config(path: Path) -> dict[str, Any]:
         allowed_vlm_keys = {
             "enabled", "base_url", "model", "timeout_seconds", "max_image_width",
             "fail_open", "verify_unclassified_motion", "suppress_false_positives",
+            "ignored_motion_types",
         }
         extra = set(vlm) - allowed_vlm_keys
         if extra:
             raise ValueError("vlm has unsupported setting(s): " + ", ".join(sorted(extra)))
+        ignored_types = vlm.get("ignored_motion_types")
+        if ignored_types is not None:
+            if (
+                not isinstance(ignored_types, list)
+                or any(not isinstance(value, str) or not value for value in ignored_types)
+            ):
+                raise ValueError("vlm.ignored_motion_types must be a list of motion types")
+            unknown_types = set(ignored_types) - MOTION_TYPES
+            if unknown_types:
+                raise ValueError(
+                    "vlm.ignored_motion_types contains unknown motion type(s): "
+                    + ", ".join(sorted(unknown_types))
+                )
         for key in ("enabled", "fail_open", "verify_unclassified_motion", "suppress_false_positives"):
             if key in vlm and not isinstance(vlm[key], bool):
                 raise ValueError(f"vlm.{key} must be a boolean")
@@ -483,6 +513,7 @@ def _build_vlm_config(
                 defaults.suppress_false_positives,
             )
         ),
+        ignored_motion_types=tuple(section.get("ignored_motion_types") or ()),
     )
 
 
@@ -708,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
                     if item.get("object_classes") is not None
                     else None
                 ),
+                ignored_motion_types=tuple(item.get("ignored_motion_types") or ()),
             )
             for item in (config.get("input_dirs") or [])
         )
