@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<9", "ruff>=0.11,<1"]
+dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
 webhook-test = ["discord.py>=2.7.1,<3", "requests>=2.32.3,<3"]
 model-export = [
   "ultralytics>=8.4.0,<9",
