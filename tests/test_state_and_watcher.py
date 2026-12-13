@@ -1,5 +1,4 @@
 import logging
-from pathlib import Path
 from threading import Barrier, Lock
 
 from haxdetector.models import DetectorConfig, InputDirectory
@@ -80,7 +79,6 @@ def test_watcher_processes_input_once_across_rescans(tmp_path, monkeypatch, capl
     state = StateStore(tmp_path / "state.sqlite3")
     calls = []
 
-    monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
     monkeypatch.setattr(
         watcher_module,
         "process_video",
@@ -122,7 +120,6 @@ def test_watcher_processes_files_oldest_first_within_a_directory(
 
     calls = []
     state = StateStore(tmp_path / "state.sqlite3")
-    monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
     monkeypatch.setattr(
         watcher_module,
         "process_video",
@@ -176,8 +173,6 @@ def test_watcher_routes_multiple_input_roots_to_named_output_folders(
     active_by_root = {}
     max_active_by_root = {}
 
-    monkeypatch.setattr(watcher_module, "probe_video", lambda *_args: 60.0)
-
     def fake_process(*args, **kwargs):
         input_root = args[0]
         with active_lock:
@@ -207,6 +202,7 @@ def test_watcher_routes_multiple_input_roots_to_named_output_folders(
                 webhook_url="https://example.test/source-one",
                 motion_threshold=0.01,
                 object_confidence_threshold=0.91,
+                object_classes=("person", "car"),
             ),
             InputDirectory(
                 source_two,
@@ -244,12 +240,18 @@ def test_watcher_routes_multiple_input_roots_to_named_output_folders(
             (
                 kwargs["input_webhook_url"],
                 kwargs["object_confidence_threshold"],
+                kwargs["object_classes"],
                 kwargs["discord_user_id"],
             )
             for kwargs in forwarded
         } == {
-            ("https://example.test/source-one", 0.91, "123456789012345678"),
-            (None, 0.84, "123456789012345678"),
+            (
+                "https://example.test/source-one",
+                0.91,
+                ("person", "car"),
+                "123456789012345678",
+            ),
+            (None, 0.84, None, "123456789012345678"),
         }
         assert {
             args[0]: args[3].motion_threshold for args in calls

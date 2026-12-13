@@ -11,6 +11,10 @@ NoNewPrivileges=true
 ProtectSystem=full
 PrivateTmp=true
 UMask=0077
+Environment="OMP_NUM_THREADS=1"
+Environment="OPENBLAS_NUM_THREADS=1"
+Environment="MKL_NUM_THREADS=1"
+Environment="NUMEXPR_NUM_THREADS=1"
 
 [Install]
 WantedBy=default.target

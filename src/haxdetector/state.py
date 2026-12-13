@@ -34,7 +34,7 @@ class StateStore:
             "SELECT status FROM inputs WHERE source_path = ? AND fingerprint = ?",
             (str(path.resolve()), fingerprint),
         ).fetchone()
-        return row is not None and row[0] == "complete"
+        return row is not None and row[0] in {"complete", "skipped"}
 
     def should_retry(self, path: Path, fingerprint: str, now: float | None = None) -> bool:
         row = self.connection.execute(
@@ -70,6 +70,16 @@ class StateStore:
             WHERE source_path = ? AND fingerprint = ?
             """,
             (time.time(), str(path.resolve()), fingerprint),
+        )
+        self.connection.commit()
+
+    def mark_skipped(self, path: Path, fingerprint: str, reason: str) -> None:
+        self.connection.execute(
+            """
+            UPDATE inputs SET status = 'skipped', error = ?, retry_after = NULL, updated_at = ?
+            WHERE source_path = ? AND fingerprint = ?
+            """,
+            (reason[:2000], time.time(), str(path.resolve()), fingerprint),
         )
         self.connection.commit()
 

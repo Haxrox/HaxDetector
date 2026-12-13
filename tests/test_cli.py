@@ -23,6 +23,7 @@ def test_config_loads_input_directory_metadata(tmp_path):
                         "dir": "/inputs/Source One",
                         "webhook": "https://example.test/source-one",
                         "motion_threshold": 0.012,
+                        "object_classes": ["person", "car"],
                     },
                     {
                         "dir": "/inputs/Source Two",
@@ -46,6 +47,7 @@ def test_config_loads_input_directory_metadata(tmp_path):
         "dir": "/inputs/Source One",
         "webhook": "https://example.test/source-one",
         "motion_threshold": 0.012,
+        "object_classes": ["person", "car"],
     }
     assert config["input_dirs"][1] == {
         "dir": "/inputs/Source Two",
@@ -107,6 +109,18 @@ def test_config_rejects_invalid_detection_thresholds(
                 ]
             },
             "object_confidence_threshold must be greater than 0",
+        ),
+        (
+            {"input_dirs": [{"dir": "/inputs/source", "object_classes": []}]},
+            "object_classes must be a non-empty list",
+        ),
+        (
+            {
+                "input_dirs": [
+                    {"dir": "/inputs/source", "object_classes": ["person", "alien"]}
+                ]
+            },
+            "contains unknown COCO class",
         ),
         ({"discord_user_id": "not-a-number"}, "discord_user_id must be"),
         ({"discord_user_id": True}, "discord_user_id must be"),
@@ -196,6 +210,7 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
                         "webhook": "https://example.test/source-one",
                         "motion_threshold": 0.04,
                         "object_confidence_threshold": 0.99,
+                        "object_classes": ["person", "car"],
                     },
                     {"dir": "Source Two"},
                 ],
@@ -240,6 +255,7 @@ def test_main_loads_json_directories_and_derives_motion_root(tmp_path, monkeypat
     assert captured["args"][0][0].webhook_url == "https://example.test/source-one"
     assert captured["args"][0][0].motion_threshold == 0.04
     assert captured["args"][0][0].object_confidence_threshold == 0.99
+    assert captured["args"][0][0].object_classes == ("person", "car")
     assert captured["args"][1] == tmp_path / "Motion"
     assert captured["max_workers"] is None
     assert captured["include_snapshot"]
@@ -410,7 +426,7 @@ def test_detection_thresholds_load_from_json_and_cli_overrides_them(
             pass
 
     monkeypatch.setattr(cli, "StateStore", FakeState)
-    monkeypatch.setattr(cli, "YoloXDetector", FakeDetector)
+    monkeypatch.setattr(cli, "load_object_detector", FakeDetector)
     monkeypatch.setattr(cli, "DirectoryWatcher", FakeWatcher)
     monkeypatch.setattr(cli, "configure_logging", lambda *_args: None)
 
@@ -438,7 +454,7 @@ def test_detection_thresholds_load_from_json_and_cli_overrides_them(
     config_path.write_text(json.dumps(config_data), encoding="utf-8")
     assert cli.main(["--config", str(config_path), "--once"]) == 0
     assert captured["detector_config"].motion_threshold == 0.003
-    assert captured["object_confidence_threshold"] == 0.9
+    assert captured["object_confidence_threshold"] == 0.45
 
 
 def test_logging_creates_latest_symlink_and_daily_rotation(tmp_path):

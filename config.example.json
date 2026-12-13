@@ -4,7 +4,8 @@
       "dir": "<path/to/input-one>",
       "webhook": "https://discord.com/api/webhooks/replace-me",
       "motion_threshold": 0.003,
-      "object_confidence_threshold": 0.9
+      "object_confidence_threshold": 0.45,
+      "object_classes": ["person", "car"]
     },
     {
       "dir": "<path/to/input-two>",
@@ -14,11 +15,34 @@
       "dir": "<path/to/input-three>"
     }
   ],
+  "detector": {
+    "sample_fps": 6.0,
+    "resize_width": 960,
+    "variance_threshold": 20.0,
+    "min_component_ratio": 0.001,
+    "motion_threshold": 0.003,
+    "max_motion_threshold": 0.65,
+    "min_motion_samples": 2,
+    "blur_kernel_size": 3,
+    "close_kernel_size": 5,
+    "ignore_shadows": true,
+    "ignore_zones": []
+  },
+  "vlm": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:11434",
+    "model": "gemma4:e4b",
+    "timeout_seconds": 30.0,
+    "max_image_width": 960,
+    "fail_open": false,
+    "verify_unclassified_motion": true,
+    "suppress_false_positives": true
+  },
   "include_snapshot": true,
   "motion_threshold": 0.003,
-  "object_confidence_threshold": 0.9,
+  "object_confidence_threshold": 0.45,
   "default_webhook_url": "https://discord.com/api/webhooks/replace-me",
   "discord_user_id": null,
-  "model_path": "models/object_detection_yolox_2022nov_int8.onnx",
+  "model_path": "models/yolo26s.onnx",
   "log_dir": "logs"
 }

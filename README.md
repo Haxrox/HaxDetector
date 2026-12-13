@@ -1,5 +1,10 @@
 # HaxDetector
 
+[![CI](https://img.shields.io/github/actions/workflow/status/Haxrox/HaxDetector/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square)](https://github.com/Haxrox/HaxDetector/actions/workflows/ci.yml)
+[![Dependabot](https://img.shields.io/badge/Dependabot-weekly%20updates-025E8C?logo=dependabot&logoColor=white&style=flat-square)](.github/dependabot.yml)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white&style=flat-square)](https://www.python.org/)
+[![License](https://img.shields.io/github/license/Haxrox/HaxDetector?style=flat-square)](LICENSE)
+
 HaxDetector is a standalone, offline video motion detector. It watches completed-video directories, writes event clips to a mirrored directory tree, and can send Discord embeds. It does not change or delete source videos.
 
 ## Input and output
@@ -26,11 +31,13 @@ For inputs with different parents, set `motion_dir` explicitly in the JSON file 
 
 The event timestamp is the first qualifying motion frame, translated to the server's local recording time. Filenames include the local UTC offset. The clip covers 60 seconds before motion starts through 60 seconds after it ends. Overlapping padded event windows are merged. If the event is too close to the source video's beginning or end, the clip uses the available footage and the embed marks the missing pre/post-roll.
 
-No-motion inputs produce no clip, but do produce a message on the input's configured webhook, or the default webhook when no input webhook is set. That message includes the maximum motion score and configured trigger threshold. The OpenCV motion score is a heuristic, not a calibrated probability.
+No-motion inputs produce no clip and no Discord message. The OpenCV motion score is a heuristic, not a calibrated probability.
 
-On motion candidates, HaxDetector runs OpenCV Zoo's YOLOX COCO object detector on CPU. It reports recognized object types with their model confidence and source-frame bounding-box coordinates, overlays boxes/labels in the motion clip, and attaches the first detected object's annotated snapshot when available. Snapshots are enabled by default; set `include_snapshot` to `false` or pass `--no-include-snapshot` to disable them. Object confidence is a model score, not a calibrated probability; COCO classes do not include every object type. The default INT8 model is sampled at 2 frames/second only while the motion heuristic is active.
+On motion candidates, HaxDetector runs the configured COCO object detector on CPU. The default YOLO26s ONNX detector reports recognized objects with model confidence and source-frame bounding boxes, overlays boxes in clips, and attaches an annotated snapshot when available. OpenCV Zoo YOLOX ONNX models remain supported when the filename contains `yolox`. Object confidence is a model score, not a calibrated probability; COCO classes do not include every object type. Inference runs at 2 frames/second only while the motion heuristic is active. Each input directory may set `object_classes` to a non-empty allowlist of COCO labels; it filters object boxes and labels for that input.
 
-Motion clips are saved and alerted when the foreground-area ratio meets `motion_threshold` (default `0.003`, or 0.3% of the frame). This is an image-area measurement, not a probability that motion occurred. The object detector uses `object_confidence_threshold` (default `0.9`); this score is also not a calibrated probability. If no recognized object meets that score, the motion clip is still saved and its embed reports unclassified motion without an object box. `--motion-only` disables object detection but still sends an embed for each motion clip.
+Motion detection samples at 6 FPS and 960 pixels wide by default. The lower foreground and variance thresholds capture smaller or subtler movement; this also creates more motion candidates, while only confirmed person, vehicle, animal, or package events ping the configured Discord user. Every motion window still gets an embed with its detected type or verification status. Semi-transparent orange boxes show foreground movement, and semi-transparent green boxes show recognized objects.
+
+Discord receives a separate event clip, starting just before the motion and extending through it. HaxDetector estimates its encoded size, then adjusts the duration to fit within an 18 MiB attachment budget, up to 45 seconds. The embed is posted first, followed by the video in a separate message; the temporary upload clip is removed after the upload request finishes. The longer local archive clip keeps its configured pre-roll and post-roll. Set `vlm.suppress_false_positives` to `false` to also save local clips for unconfirmed motion. The classifier defaults to `http://127.0.0.1:11434` with model tag `gemma4:e4b`; configure `vlm.base_url` and `vlm.model` for your Ollama server. Classification failures never ping. `--motion-only` disables object detection, but Ollama still classifies motion candidates before an alert can be sent.
 
 The watcher waits for a file to stop changing and for `ffprobe` to read it before analysis. Since HaxDetector works on finalized recordings, alerts are delayed until the recording closes and the file has been analyzed. It scans existing files on startup and records processed inputs in a SQLite database so a restart does not normally repeat completed work. Some source files can be zero-byte or unfinalized; those are retried and logged, never removed.
 
@@ -42,12 +49,12 @@ Requirements: Python 3.10+, FFmpeg (`ffmpeg` and `ffprobe`) on `PATH`.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e .
+.venv/bin/python -m pip install -e '.[model-export]'
 .venv/bin/python scripts/download_model.py
 cp config.example.json config.json
 ```
 
-Edit `config.json` with input directory objects. Each entry requires `dir` and may override `webhook`, `motion_threshold`, and `object_confidence_threshold`; omitted settings use their global defaults. `default_webhook_url` is used when an input does not specify a webhook, but is unnecessary if every input has its own webhook. The old string-only `input_dirs` format is not accepted; move each path into an object and put its webhook on that object. Set `discord_user_id` to a numeric Discord user ID to ping it on motion alerts only; leave it `null` to disable pings. Existing `motion_webhook_url` and `no_motion_webhook_url` config keys and command-line flags remain accepted as default-webhook fallbacks, with the motion URL preferred when both are set. `config.json` is ignored by Git. Detection thresholds can be adjusted globally or per input; command-line threshold flags override both global and per-input JSON values. If `motion_dir` is omitted, clips go to `Motion/<input directory basename>` beside the shared parent directory.
+Edit `config.json` with input directory objects. Each entry requires `dir` and may override `webhook`, `motion_threshold`, and `object_confidence_threshold`; omitted settings use their global defaults. `object_classes`, when provided, must be a non-empty list of exact COCO class names and filters that input's object detections; it does not affect motion detection or Ollama classification. `default_webhook_url` is used when an input does not specify a webhook, but is unnecessary if every input has its own webhook. The old string-only `input_dirs` format is not accepted; move each path into an object and put its webhook on that object. Set `discord_user_id` to a numeric Discord user ID to ping important-motion alerts only; leave it `null` to disable pings. The `vlm` section configures Ollama and fails closed when it is unavailable. `config.json` is ignored by Git. Detection thresholds can be adjusted globally or per input; command-line threshold flags override both global and per-input JSON values. If `motion_dir` is omitted, clips go to `Motion/<input directory basename>` beside the shared parent directory.
 
 ## Run
 
@@ -65,7 +72,7 @@ bash run.sh \
   --once
 ```
 
-HaxDetector sends one Discord embed per motion clip, with input and output clip paths relative to their roots, event start/end and source timestamps in `YYYY-MM-DD HH:MM:SS.mmm` format, motion score and threshold, recognized object types and confidence, bounding-box coordinates, and disk usage for the filesystem containing `motion_dir`, shown as both percent used and `used / total` in human-readable units. Input paths include the input directory basename; output paths are relative to `motion_dir`. No-motion embeds include the input clip path. Motion alerts ping only the configured user ID, when set. Annotated image attachments are enabled by default when an object box is available.
+HaxDetector sends a Discord embed for each detected motion window, including unconfirmed motion. Embeds include the Ollama detected type and summary, event timestamps, motion score, recognized object types, and motion clip details. Only confirmed important motion (person, vehicle, animal, or package) pings the configured user ID; unconfirmed or unimportant motion is sent without a ping. The upload clip is sent as a separate message immediately after the embed and removed from disk after the upload request. Annotated snapshots are enabled by default when a detection box is available.
 
 Webhook failures log the HTTP status, response body, and safe diagnostic headers (`Server`, `CF-Ray`, and `Content-Type`) to help diagnose rejected sends; the webhook URL is not logged.
 
@@ -94,19 +101,19 @@ Useful options:
 --stable-seconds 60          Minimum unchanged period before probing
 --max-workers N              Cap concurrent directory workers (default: one per input directory)
 --include-snapshot           Attach an annotated snapshot to the motion webhook (on by default)
---sample-fps 4               Frames analyzed per second of source video
+--sample-fps 6               Frames analyzed per second of source video
 --object-sample-fps 2        Maximum object-inference rate during motion
---model-path models/...      Path to the installed YOLOX ONNX model
+--model-path models/...      Path to the ONNX object detector
 --motion-only                Disable object classification and annotated boxes
---object-confidence-threshold 0.9
+--object-confidence-threshold 0.45
 --motion-threshold 0.003     Foreground-area ratio that qualifies as motion
---event-gap-seconds 2        Quiet gap that ends an event
+--event-gap-seconds 3        Quiet gap that ends an event
 --pre-roll-seconds 60
 --post-roll-seconds 60
 --state-db /path/state.db    Persistent processing state
 ```
 
-The motion detector uses OpenCV MOG2 foreground extraction and connected-component filtering. Thresholds should be calibrated on representative day/night, weather, lighting, and scene-change footage. Do not treat the motion score as a probability: validate precision, recall, and false positives on labeled examples before unattended deployment. The object detector is the OpenCV Zoo YOLOX model (Apache-2.0, COCO classes); its confidence scores and labels are likewise not calibrated or guaranteed for every scene or object. A higher object-score threshold reduces low-scoring detections, but may also miss real objects. Review representative local recordings before relying on alerts. The INT8 model is the default for lower CPU cost; FP32 weights can be selected with `python scripts/download_model.py --precision fp32`. Inference runs on CPU.
+The motion detector uses OpenCV MOG2 foreground extraction and connected-component filtering. Thresholds should be calibrated on representative day/night, weather, lighting, and scene-change footage. Do not treat the motion score as a probability. The object detector's confidence scores and labels are not calibrated or guaranteed for every scene or object. Review representative local recordings before relying on alerts. The default YOLO26s weights are exported to ONNX by the download script. Inference runs on CPU.
 
 The current pipeline uses CPU inference. By default, one worker handles each input directory, processing that directory's files sequentially; `max_workers` or `--max-workers` can cap concurrent input processing. Benchmark representative recordings on the deployment host and tune this limit before unattended operation.
 
@@ -143,8 +150,14 @@ YOLOX is not universally the most accurate or fastest detector, but the OpenCV Z
 ## Testing
 
 ```bash
-pytest
+python -m pip install -e '.[dev]'
+ruff check src tests scripts
+pytest -q
 ```
 
 Tests use generated local videos and mock Discord HTTP requests; no external service or real webhook is required.
+
+## CI and project status
+
+GitHub Actions runs Ruff linting and the Python test suite on Python 3.10 and 3.14 for pull requests and pushes to `main`. The workflow uses the reusable Preflight and CI-Gate workflows from [HaxGHA](https://github.com/Haxrox/HaxGHA). Dependabot checks pip packages and GitHub Actions weekly. HaxDetector requires Python 3.10 or newer and is distributed under the MIT License.
 
