@@ -29,19 +29,18 @@ jobs:
         Python.lint-and-test:
           filters:
             - ".github/workflows/**"
-            - ".github/dependabot.yml"
-            - "config.example.json"
-            - "README.md"
-            - "LICENSE"
             - "pyproject.toml"
             - "scripts/**"
             - "src/**"
             - "tests/**"
+        Config.validate-example:
+          filters:
+            - "config.example.json"
 
   lint-and-test:
     name: Python ${{ matrix.python-version }}
     needs: preflight
-    if: ${{ needs.preflight.outputs.should-run == 'true' }}
+    if: ${{ fromJSON(needs.preflight.outputs.jobs)['Python.lint-and-test'] == true }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -65,9 +64,30 @@ jobs:
       - name: Run tests
         run: pytest -q
 
+  validate-config-example:
+    name: Validate example config
+    needs: preflight
+    if: ${{ fromJSON(needs.preflight.outputs.jobs)['Config.validate-example'] == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install project and development tools
+        run: python -m pip install -e ".[dev]"
+      - name: Validate example config
+        run: pytest -q tests/test_cli.py::test_example_config_is_valid
+
   ci-gate:
     name: CI Gate
-    needs: [preflight, lint-and-test]
+    needs: [preflight, lint-and-test, validate-config-example]
     if: always()
     uses: Haxrox/HaxGHA/.github/workflows/reuse-ci-gate.yml@ci-gate-v1
     with:

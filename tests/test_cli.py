@@ -61,6 +61,14 @@ def test_config_loads_input_directory_metadata(tmp_path):
     assert config["discord_user_id"] == "123456789012345678"
 
 
+def test_example_config_is_valid():
+    config_path = Path(__file__).resolve().parents[1] / "config.example.json"
+
+    config = load_config(config_path)
+
+    assert config["input_dirs"]
+
+
 @pytest.mark.parametrize(
     ("key", "value", "message"),
     [
