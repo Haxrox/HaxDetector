@@ -123,7 +123,7 @@ def _encode_discord_clip(
             clip_end,
             ffmpeg,
             clip_detections,
-            1.0 / object_sample_fps,
+            max(1.0, 2.0 / object_sample_fps),
             clip_regions,
             min(1.0, max(0.25, clip_duration / max(1, len(clip_regions)))),
             max_width,
@@ -366,7 +366,7 @@ def process_video(
                 window.clip_end_seconds,
                 ffmpeg,
                 clip_detections,
-                1.0 / object_sample_fps,
+                max(1.0, 2.0 / object_sample_fps),
                 clip_motion_regions,
                 min(
                     2.0,

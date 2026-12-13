@@ -109,13 +109,19 @@ def test_yolox_preserves_bgr_channels_without_normalizing(tmp_path, monkeypatch)
     assert tuple(net.input[0, :, 0, 0]) == (0.0, 0.0, 255.0)
 
 
-def test_draw_motion_regions_marks_the_detected_area():
+def test_draw_motion_regions_marks_the_detected_area_without_a_generic_label(
+    monkeypatch,
+):
     frame = np.full((100, 100, 3), (40, 80, 120), dtype=np.uint8)
     region = MotionRegion(1.0, 10, 20, 50, 60, 100, 100)
+    monkeypatch.setattr(
+        "haxdetector.object_detector.cv2.putText",
+        lambda *_args, **_kwargs: pytest.fail("motion regions should have no text label"),
+    )
 
     annotated = draw_motion_regions(frame, (region,))
 
-    assert np.allclose(annotated[59, 49], (14, 135, 208), atol=1)
+    assert np.allclose(annotated[59, 49], (26, 110, 167), atol=1)
     assert tuple(frame[59, 49]) == (40, 80, 120)
 
 
@@ -125,7 +131,7 @@ def test_draw_object_boxes_are_semitransparent_and_keep_labels():
 
     annotated = draw_detections(frame, (detection,))
 
-    assert np.allclose(annotated[59, 49], (14, 194, 42), atol=1)
+    assert np.allclose(annotated[59, 49], (26, 141, 78), atol=1)
     assert tuple(frame[59, 49]) == (40, 80, 120)
 
 

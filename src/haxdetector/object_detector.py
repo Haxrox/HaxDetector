@@ -440,13 +440,14 @@ def draw_detections(
             3,
         )
     if detections:
-        annotated = cv2.addWeighted(overlay, 0.65, frame, 0.35, 0.0)
+        annotated = cv2.addWeighted(overlay, 0.35, frame, 0.65, 0.0)
 
+    label_overlay = annotated.copy()
     for detection in detections:
         label = f"{detection.label} {detection.confidence:.0%}"
         baseline_y = max(24, detection.y1 - 8)
         cv2.putText(
-            annotated,
+            label_overlay,
             label,
             (detection.x1, baseline_y),
             cv2.FONT_HERSHEY_SIMPLEX,
@@ -456,7 +457,7 @@ def draw_detections(
             cv2.LINE_AA,
         )
         cv2.putText(
-            annotated,
+            label_overlay,
             label,
             (detection.x1, baseline_y),
             cv2.FONT_HERSHEY_SIMPLEX,
@@ -465,6 +466,8 @@ def draw_detections(
             2,
             cv2.LINE_AA,
         )
+    if detections:
+        annotated = cv2.addWeighted(label_overlay, 0.75, annotated, 0.25, 0.0)
     return annotated
 
 
@@ -482,31 +485,7 @@ def draw_motion_regions(
         y2 = max(y1 + 1, min(frame_height, region.y2))
         cv2.rectangle(overlay, (x1, y1), (x2 - 1, y2 - 1), (0, 165, 255), 3)
     if regions:
-        annotated = cv2.addWeighted(overlay, 0.65, frame, 0.35, 0.0)
-
-    for region in regions:
-        x1 = max(0, min(frame_width - 1, region.x1))
-        y1 = max(0, min(frame_height - 1, region.y1))
-        cv2.putText(
-            annotated,
-            "Motion",
-            (x1, max(24, y1 - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 0, 0),
-            4,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            annotated,
-            "Motion",
-            (x1, max(24, y1 - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 165, 255),
-            2,
-            cv2.LINE_AA,
-        )
+        annotated = cv2.addWeighted(overlay, 0.35, frame, 0.65, 0.0)
     return annotated
 
 

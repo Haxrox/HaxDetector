@@ -8,6 +8,11 @@ from pathlib import Path
 
 from haxdetector.models import MotionRegion, ObjectDetection
 
+OBJECT_BOX_ALPHA = 0.35
+OBJECT_LABEL_ALPHA = 0.75
+OBJECT_LABEL_BACKGROUND_ALPHA = 0.35
+MOTION_BOX_ALPHA = 0.35
+
 
 class CorruptMediaError(RuntimeError):
     """Raised when a media file is empty, truncated, or unreadable by ffprobe."""
@@ -124,22 +129,23 @@ def extract_clip(
         box_width = max(1, detection.x2 - detection.x1)
         box_height = max(1, detection.y2 - detection.y1)
         label = f"{detection.label} {detection.confidence:.0%}"
-        overlay_scale = (
-            max(1.0, detection.frame_width / max_width)
-            if max_width is not None and max_width > 0
-            else 1.0
+        reference_width = (
+            max_width if max_width is not None and max_width > 0 else 1280
         )
+        overlay_scale = max(1.0, detection.frame_width / reference_width)
         box_thickness = max(3, ceil(3 * overlay_scale))
         filters.append(
             f"drawbox=x={detection.x1}:y={detection.y1}:"
-            f"w={box_width}:h={box_height}:color=lime@0.65:t={box_thickness}:"
+            f"w={box_width}:h={box_height}:color=lime@{OBJECT_BOX_ALPHA}:t={box_thickness}:"
             f"enable={enabled}"
         )
         filters.append(
-            f"drawtext=text='{label}':fontcolor=white:"
-            f"fontsize={round(20 * overlay_scale)}:"
-            f"box=1:boxcolor=black@0.75:x={detection.x1}:"
-            f"y={max(0, detection.y1 - round(28 * overlay_scale))}:"
+            f"drawtext=text='{label}':expansion=none:"
+            f"fontcolor=white@{OBJECT_LABEL_ALPHA}:"
+            f"fontsize={round(28 * overlay_scale)}:"
+            f"box=1:boxcolor=black@{OBJECT_LABEL_BACKGROUND_ALPHA}:boxborderw=5:"
+            f"fix_bounds=1:x={detection.x1}:"
+            f"y={max(0, detection.y1 - round(36 * overlay_scale))}:"
             f"enable={enabled}"
         )
     for region in motion_regions:
@@ -150,15 +156,12 @@ def extract_clip(
         enabled = f"'between(t\\,{visible_start:.3f}\\,{visible_end:.3f})'"
         box_width = max(1, region.x2 - region.x1)
         box_height = max(1, region.y2 - region.y1)
-        overlay_scale = (
-            max(1.0, region.frame_width / max_width)
-            if max_width is not None and max_width > 0
-            else 1.0
-        )
+        reference_width = max_width if max_width is not None and max_width > 0 else 1280
+        overlay_scale = max(1.0, region.frame_width / reference_width)
         box_thickness = max(3, ceil(3 * overlay_scale))
         filters.append(
             f"drawbox=x={region.x1}:y={region.y1}:"
-            f"w={box_width}:h={box_height}:color=orange@0.65:t={box_thickness}:"
+            f"w={box_width}:h={box_height}:color=orange@{MOTION_BOX_ALPHA}:t={box_thickness}:"
             f"enable={enabled}"
         )
     if max_width is not None and max_width > 0:

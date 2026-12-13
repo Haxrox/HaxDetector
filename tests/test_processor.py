@@ -172,7 +172,11 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
     archive_calls = [call for call in extract_calls if call[0] == clips[0]]
     assert len(archive_calls) == 1
     assert tuple(item.label for item in archive_calls[0][3][1]) == ("person", "car")
+    assert archive_calls[0][3][2] == 1.0
     assert archive_calls[0][3][3] == motion_regions
+    discord_calls = [call for call in extract_calls if call[0] != clips[0]]
+    assert discord_calls
+    assert all(call[3][2] == 1.0 for call in discord_calls)
 
 
 def test_camera_noise_sends_embed_and_discord_clip_without_ping_or_archive(
