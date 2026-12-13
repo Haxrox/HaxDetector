@@ -99,6 +99,8 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
 ):
     source_root, source, motion_root = _source_tree(tmp_path)
     sent = []
+    detector_config = DetectorConfig(sample_fps=6.0)
+    object_sample_fps = 2.0
     detections = (
         ObjectDetection(105.0, "person", 0.91, 120, 80, 240, 300, 1920, 1080),
         ObjectDetection(106.0, "car", 0.99, 300, 80, 500, 220, 1920, 1080),
@@ -132,10 +134,11 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
         source_root,
         motion_root,
         source,
-        DetectorConfig(),
+        detector_config,
         "https://example.test/default",
         input_webhook_url="https://example.test/source-one",
         object_confidence_threshold=0.91,
+        object_sample_fps=object_sample_fps,
         discord_user_id="123456789012345678",
         vlm_config=VlmConfig(enabled=True),
     )
@@ -172,11 +175,15 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
     archive_calls = [call for call in extract_calls if call[0] == clips[0]]
     assert len(archive_calls) == 1
     assert tuple(item.label for item in archive_calls[0][3][1]) == ("person", "car")
-    assert archive_calls[0][3][2] == 1.0
+    assert archive_calls[0][3][2] == 1.0 / object_sample_fps
     assert archive_calls[0][3][3] == motion_regions
+    assert archive_calls[0][3][4] == 1.0 / detector_config.sample_fps
     discord_calls = [call for call in extract_calls if call[0] != clips[0]]
     assert discord_calls
-    assert all(call[3][2] == 1.0 for call in discord_calls)
+    assert all(call[3][2] == 1.0 / object_sample_fps for call in discord_calls)
+    assert all(
+        call[3][4] == 1.0 / detector_config.sample_fps for call in discord_calls
+    )
 
 
 def test_camera_noise_sends_embed_and_discord_clip_without_ping_or_archive(
