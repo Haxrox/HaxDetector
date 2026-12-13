@@ -125,8 +125,8 @@ def test_draw_object_boxes_are_semitransparent_and_keep_labels():
 
     annotated = draw_detections(frame, (detection,))
 
-    assert np.allclose(annotated[20, 10], (14, 194, 42), atol=1)
-    assert tuple(frame[20, 10]) == (40, 80, 120)
+    assert np.allclose(annotated[59, 49], (14, 194, 42), atol=1)
+    assert tuple(frame[59, 49]) == (40, 80, 120)
 
 
 def test_yolox_serializes_shared_network_inference(tmp_path, monkeypatch):
