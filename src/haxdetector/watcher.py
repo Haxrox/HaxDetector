@@ -303,7 +303,7 @@ class DirectoryWatcher:
                 detector_config,
                 object_confidence_threshold,
             )
-        except MissingMoovAtomError as error:
+        except MissingMoovAtomError:
             if not detector_config.repair_missing_moov:
                 raise
             reference = self._find_repair_reference(input_root, source, detector_config)
