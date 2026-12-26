@@ -11,9 +11,11 @@ from haxdetector.models import (
     MotionRegion,
     MotionWindow,
     ObjectDetection,
+    TrackerConfig,
     VideoAnalysis,
 )
 from haxdetector.object_detector import ObjectDetector
+from haxdetector.tracker import ByteTracker
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,61 @@ def _apply_ignore_zones(
         x2 = max(x1, min(width, round(x2_norm * width)))
         y2 = max(y1, min(height, round(y2_norm * height)))
         mask[y1:y2, x1:x2] = 0
+
+
+def _build_include_mask(
+    height: int,
+    width: int,
+    include_zones: tuple[tuple[tuple[float, float], ...], ...],
+) -> np.ndarray | None:
+    if not include_zones:
+        return None
+    mask = np.zeros((height, width), dtype=np.uint8)
+    for polygon in include_zones:
+        pts = np.array(
+            [
+                [
+                    max(0, min(width - 1, round(x * width))),
+                    max(0, min(height - 1, round(y * height))),
+                ]
+                for x, y in polygon
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(mask, [pts], 255)
+    return mask
+
+
+def _point_in_include_zones(
+    x_norm: float,
+    y_norm: float,
+    include_zones: tuple[tuple[tuple[float, float], ...], ...],
+) -> bool:
+    if not include_zones:
+        return True
+    point = (float(x_norm), float(y_norm))
+    for polygon in include_zones:
+        contour = np.array(polygon, dtype=np.float32)
+        if cv2.pointPolygonTest(contour, point, False) >= 0:
+            return True
+    return False
+
+
+def _box_motion_overlap(
+    detection: ObjectDetection,
+    mask: np.ndarray,
+) -> float:
+    mask_height, mask_width = mask.shape[:2]
+    if detection.frame_width <= 0 or detection.frame_height <= 0:
+        return 0.0
+    x1 = max(0, min(mask_width - 1, int(detection.x1 * mask_width / detection.frame_width)))
+    y1 = max(0, min(mask_height - 1, int(detection.y1 * mask_height / detection.frame_height)))
+    x2 = max(x1 + 1, min(mask_width, round(detection.x2 * mask_width / detection.frame_width)))
+    y2 = max(y1 + 1, min(mask_height, round(detection.y2 * mask_height / detection.frame_height)))
+    box_mask = mask[y1:y2, x1:x2]
+    if box_mask.size == 0:
+        return 0.0
+    return float(np.count_nonzero(box_mask)) / float(box_mask.size)
 
 
 def _foreground_regions(
@@ -256,6 +313,7 @@ def analyze_video(
     object_detector: ObjectDetector | None = None,
     object_sample_fps: float = 2.0,
     object_confidence_threshold: float | None = None,
+    tracker_config: TrackerConfig | None = None,
 ) -> VideoAnalysis:
     path = Path(path)
     duration = probe_video(path, ffprobe)
@@ -285,6 +343,14 @@ def analyze_video(
     object_detections: list[ObjectDetection] = []
     motion_regions: list[MotionRegion] = []
     max_score = 0.0
+    include_mask: np.ndarray | None = None
+    include_mask_shape: tuple[int, int] | None = None
+    tracker = (
+        ByteTracker(tracker_config)
+        if tracker_config is not None and tracker_config.enabled
+        else None
+    )
+    last_track_ts: float | None = None
 
     try:
         while True:
@@ -328,6 +394,16 @@ def analyze_video(
                     # MOG2 marks shadows as 127 and true foreground as 255
                     _, mask = cv2.threshold(mask, 200, 255, cv2.THRESH_BINARY)
 
+                if config.include_zones:
+                    if include_mask is None or include_mask_shape != mask.shape[:2]:
+                        include_mask_shape = mask.shape[:2]
+                        include_mask = _build_include_mask(
+                            include_mask_shape[0],
+                            include_mask_shape[1],
+                            config.include_zones,
+                        )
+                    if include_mask is not None:
+                        mask = cv2.bitwise_and(mask, include_mask)
                 _apply_ignore_zones(mask, config.ignore_zones)
                 mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
                 mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
@@ -361,18 +437,55 @@ def analyze_video(
                     and consecutive_motion_hits >= 2
                     and timestamp >= next_object_sample
                 ):
-                    object_detections.extend(
-                        object_detector.detect(
+                    if tracker is not None and tracker_config is not None:
+                        if last_track_ts is not None and timestamp - last_track_ts > config.event_gap_seconds:
+                            tracker.reset()
+                        base_conf = (
+                            object_confidence_threshold
+                            if object_confidence_threshold is not None
+                            else getattr(
+                                object_detector,
+                                "confidence_threshold",
+                                tracker_config.track_high_thresh,
+                            )
+                        )
+                        raw_detections = object_detector.detect(
+                            original_frame,
+                            timestamp,
+                            min(tracker_config.track_low_thresh, base_conf),
+                        )
+                        last_track_ts = timestamp
+                        raw_detections = tracker.update(raw_detections, timestamp)
+                    else:
+                        raw_detections = object_detector.detect(
                             original_frame,
                             timestamp,
                             object_confidence_threshold,
                         )
-                    )
+                    for detection in raw_detections:
+                        if config.include_zones:
+                            anchor_x = ((detection.x1 + detection.x2) / 2.0) / detection.frame_width
+                            anchor_y = detection.y2 / detection.frame_height
+                            if not _point_in_include_zones(
+                                anchor_x,
+                                anchor_y,
+                                config.include_zones,
+                            ):
+                                continue
+                        if (
+                            config.min_object_motion_overlap > 0.0
+                            and _box_motion_overlap(detection, mask)
+                            < config.min_object_motion_overlap
+                        ):
+                            continue
+                        object_detections.append(detection)
                     next_object_sample = timestamp + 1.0 / object_sample_fps
             frame_index += 1
     finally:
         capture.release()
 
+    if tracker is not None:
+        object_detections = list(tracker.filter_confirmed(object_detections))
     events = events_from_scores(samples, config)
     logger.info(
         "Analyzed %s: duration=%.2fs, max_motion_score=%.5f, events=%d",

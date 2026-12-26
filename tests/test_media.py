@@ -77,3 +77,38 @@ def test_extract_clip_scales_saved_clip_labels_for_full_resolution_video(
     assert "drawtext=text='person 90%'" in filters
     assert "fontsize=42" in filters
     assert "scale=" not in filters
+
+
+def test_extract_clip_uses_filter_script_for_huge_filter_graphs(tmp_path, monkeypatch):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    destination = tmp_path / "archive.mp4"
+    captured = {}
+
+    def fake_run(command, **_kwargs):
+        captured["command"] = command
+        script_path = Path(command[command.index("-filter_script:v") + 1])
+        captured["script_contents"] = script_path.read_text(encoding="utf-8")
+        captured["script_path"] = script_path
+        Path(command[-1]).write_bytes(b"encoded clip")
+
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    monkeypatch.setattr(media, "probe_video", lambda _path: 3.0)
+
+    regions = tuple(
+        MotionRegion(index * 0.01, 10, 20, 50, 60, 1920, 1080)
+        for index in range(250)
+    )
+    media.extract_clip(
+        source,
+        destination,
+        0.0,
+        3.0,
+        motion_regions=regions,
+    )
+
+    assert "-vf" not in captured["command"]
+    assert "-filter_script:v" in captured["command"]
+    assert "drawbox=" in captured["script_contents"]
+    assert not captured["script_path"].exists()
+    assert destination.read_bytes() == b"encoded clip"

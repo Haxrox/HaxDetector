@@ -12,21 +12,32 @@ from haxdetector.media import (
 )
 from haxdetector.models import (
     DetectorConfig,
+    MotionPriority,
     MotionRegion,
     MotionWindow,
     ObjectDetection,
+    TrackerConfig,
     VlmClassification,
     VlmConfig,
+    effective_event_priority,
+    priority_color,
+    priority_display_name,
+    priority_for_label,
 )
 from haxdetector.object_detector import (
     ObjectDetector,
     SECURITY_CLASSES,
     draw_detections,
     draw_motion_regions,
+    draw_vlm_box,
     encode_jpeg,
     extract_frame,
 )
-from haxdetector.vlm import IMPORTANT_MOTION_TYPES, classify_motion_frame
+from haxdetector.vlm import (
+    IMPORTANT_MOTION_TYPES,
+    build_motion_contact_sheet,
+    classify_motion_frame,
+)
 from haxdetector.webhook import disk_usage_value, send_embed
 
 logger = logging.getLogger(__name__)
@@ -36,6 +47,17 @@ DISCORD_CLIP_MAX_SECONDS = 45.0
 
 def _format_embed_timestamp(value: datetime) -> str:
     return value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _original_time_token(
+    source: Path,
+    source_root: Path,
+    source_start: datetime,
+) -> str:
+    prefix = f"{source_root.name}-"
+    if source.stem.startswith(prefix):
+        return source.stem[len(prefix) :]
+    return source_start.strftime("%H-%M-%S")
 
 
 def _window_keyframe_timestamp(
@@ -77,8 +99,10 @@ def _encode_discord_clip(
     object_sample_fps: float,
     target_timestamp_seconds: float | None = None,
     motion_sample_fps: float = 6.0,
+    vlm_bbox: tuple[int, int, int, int] | None = None,
+    vlm_label: str | None = None,
 ) -> tuple[Path, float, int] | None:
-    clip_bounds_start = max(0.0, window.event_start_seconds - 0.5)
+    clip_bounds_start = max(0.0, window.event_start_seconds)
     clip_bounds_end = min(duration_seconds, window.event_end_seconds + 0.5)
     maximum_duration = min(
         DISCORD_CLIP_MAX_SECONDS,
@@ -87,22 +111,9 @@ def _encode_discord_clip(
     if maximum_duration <= 0.0:
         return None
 
-    target_timestamp = (
-        window.peak_timestamp_seconds
-        if target_timestamp_seconds is None
-        else target_timestamp_seconds
-    )
-    target_timestamp = min(
-        max(target_timestamp, clip_bounds_start),
-        clip_bounds_end,
-    )
-
     def clip_interval(clip_duration: float) -> tuple[float, float]:
         clip_duration = min(clip_duration, maximum_duration)
-        start = min(
-            max(target_timestamp - clip_duration / 2, clip_bounds_start),
-            clip_bounds_end - clip_duration,
-        )
+        start = clip_bounds_start
         return start, start + clip_duration
 
     def encode(path: Path, clip_duration: float, max_width: int, crf: int) -> int:
@@ -129,6 +140,9 @@ def _encode_discord_clip(
             1.0 / motion_sample_fps,
             max_width,
             crf,
+            vlm_bbox=vlm_bbox,
+            vlm_label=vlm_label,
+            vlm_timestamp_seconds=target_timestamp_seconds,
         )
         return path.stat().st_size
 
@@ -220,7 +234,12 @@ def process_video(
     object_confidence_threshold: float | None = None,
     object_classes: tuple[str, ...] | None = None,
     ignored_motion_types: tuple[str, ...] = (),
+    allowed_motion_types: tuple[str, ...] | None = None,
     vlm_config: VlmConfig | None = None,
+    tracker_config: TrackerConfig | None = None,
+    min_mention_priority: MotionPriority = MotionPriority.WILDLIFE,
+    min_alert_priority: MotionPriority | None = None,
+    vlm_prompt: str | None = None,
 ) -> tuple[Path, ...]:
     if object_sample_fps <= 0:
         raise ValueError("object_sample_fps must be greater than zero")
@@ -237,6 +256,7 @@ def process_video(
         object_detector,
         object_sample_fps,
         object_confidence_threshold,
+        tracker_config=tracker_config,
     )
     if not analysis.events:
         return ()
@@ -268,31 +288,30 @@ def process_video(
             <= detection.timestamp_seconds
             <= window.event_end_seconds
         )
+        if tracker_config is not None and tracker_config.enabled and not event_detections:
+            continue
         best_detection = (
-            max(event_detections, key=lambda detection: detection.confidence)
+            min(
+                event_detections,
+                key=lambda detection: (
+                    priority_for_label(detection.label),
+                    -detection.confidence,
+                ),
+            )
             if event_detections
             else None
         )
 
-        confidence_by_label: dict[str, float] = {}
-        for detection in event_detections:
-            confidence_by_label[detection.label] = max(
-                confidence_by_label.get(detection.label, 0.0),
-                detection.confidence,
-            )
-        object_summary = (
-            ", ".join(
-                f"{label} ({confidence:.0%})"
-                for label, confidence in sorted(
-                    confidence_by_label.items(),
-                    key=lambda item: item[1],
-                    reverse=True,
-                )
-            )
-            or "Unclassified motion (no object detected)"
+        event_motion_regions = tuple(
+            region
+            for region in analysis.motion_regions
+            if window.event_start_seconds
+            <= region.timestamp_seconds
+            <= window.event_end_seconds
         )
 
-        # Stage 2: VLM classification on clean unannotated keyframe
+        # Stage 2: VLM classification on a 2x2 BEFORE / PEAK / AFTER / DIFF contact sheet
+        # so the VLM can see what actually moved instead of blaming static parked objects.
         vlm_result: VlmClassification | None = None
         keyframe_ts = _window_keyframe_timestamp(window, best_detection)
         if vlm_config is not None and vlm_config.enabled:
@@ -300,11 +319,53 @@ def process_video(
                 best_detection is not None or vlm_config.verify_unclassified_motion
             )
             if should_verify:
-                clean_frame = extract_frame(source, keyframe_ts)
+                max_frame_ts = max(0.0, analysis.duration_seconds - 0.1)
+                before_ts = max(0.0, keyframe_ts - 1.0)
+                after_ts = min(max_frame_ts, keyframe_ts + 1.0)
+                peak_frame = extract_frame(source, keyframe_ts)
+                try:
+                    before_frame = (
+                        extract_frame(source, before_ts)
+                        if before_ts < keyframe_ts - 0.05
+                        else peak_frame
+                    )
+                except Exception:
+                    before_frame = peak_frame
+                try:
+                    after_frame = (
+                        extract_frame(source, after_ts)
+                        if after_ts > keyframe_ts + 0.05
+                        else peak_frame
+                    )
+                except Exception:
+                    after_frame = peak_frame
+                nearest_region = min(
+                    event_motion_regions,
+                    key=lambda region: abs(region.timestamp_seconds - keyframe_ts),
+                    default=None,
+                )
+                peak_regions = (
+                    tuple(
+                        region
+                        for region in event_motion_regions
+                        if region.timestamp_seconds == nearest_region.timestamp_seconds
+                    )
+                    if nearest_region is not None
+                    else ()
+                )
+                contact_sheet = build_motion_contact_sheet(
+                    before_frame,
+                    peak_frame,
+                    after_frame,
+                    motion_regions=peak_regions,
+                    max_width=vlm_config.max_image_width,
+                )
                 vlm_result = classify_motion_frame(
-                    clean_frame,
+                    contact_sheet,
                     vlm_config,
-                    stage1_hint=object_summary if best_detection is not None else None,
+                    stage1_hint=None,
+                    is_contact_sheet=True,
+                    custom_prompt=vlm_prompt,
                 )
 
         ignored_types = set(ignored_motion_types)
@@ -315,6 +376,34 @@ def process_video(
                 "Ignoring motion window for %s (type=%s is suppressed for this camera)",
                 source,
                 vlm_result.motion_type,
+            )
+            continue
+
+        if allowed_motion_types is not None:
+            allowed_set = set(allowed_motion_types)
+            if (
+                vlm_result is None
+                or not vlm_result.confirmed
+                or vlm_result.motion_type not in allowed_set
+            ):
+                logger.info(
+                    "Skipping motion window for %s (type=%s, confirmed=%s not in allowed_motion_types=%s)",
+                    source,
+                    vlm_result.motion_type if vlm_result is not None else "none",
+                    vlm_result.confirmed if vlm_result is not None else False,
+                    ",".join(sorted(allowed_set)),
+                )
+                continue
+
+        event_priority = effective_event_priority(event_detections, vlm_result)
+        if min_alert_priority is not None and event_priority > min_alert_priority:
+            logger.info(
+                "Skipping motion window for %s (priority=P%d %s below min_alert_priority=P%d %s)",
+                source,
+                int(event_priority),
+                priority_display_name(event_priority),
+                int(min_alert_priority),
+                priority_display_name(min_alert_priority),
             )
             continue
 
@@ -336,8 +425,9 @@ def process_video(
         event_time = source_start + timedelta(seconds=window.event_start_seconds)
         event_end_time = source_start + timedelta(seconds=window.event_end_seconds)
         stamp = format_event_timestamp(event_time)
+        original_time = _original_time_token(source, source_root, source_start)
         destination = output_dir / (
-            f"{source.stem}__motion-{stamp}-{index:02d}.mp4"
+            f"P{int(event_priority)}-{original_time}_motion-{stamp}-{index:02d}.mp4"
         )
         clip_motion_regions = tuple(
             region
@@ -370,53 +460,15 @@ def process_video(
                 1.0 / object_sample_fps,
                 clip_motion_regions,
                 1.0 / detector_config.sample_fps,
+                vlm_bbox=vlm_result.bbox if vlm_result is not None else None,
+                vlm_label=vlm_result.motion_type if vlm_result is not None else None,
+                vlm_timestamp_seconds=keyframe_ts,
             )
         if not suppress_clip:
             output_paths.append(destination)
             output_clip_path = str(destination.relative_to(motion_root.parent))
         else:
             output_clip_path = "Clip saving suppressed for unconfirmed motion"
-
-        event_motion_regions = tuple(
-            region
-            for region in analysis.motion_regions
-            if window.event_start_seconds
-            <= region.timestamp_seconds
-            <= window.event_end_seconds
-        )
-
-        box_summary = (
-            "; ".join(
-                (
-                    f"{detection.label} at +{detection.timestamp_seconds - window.clip_start_seconds:.1f}s: "
-                    f"({detection.x1},{detection.y1})-({detection.x2},{detection.y2}), "
-                    f"{detection.confidence:.0%}"
-                )
-                for detection in sorted(
-                    event_detections,
-                    key=lambda item: item.confidence,
-                    reverse=True,
-                )[:3]
-            )
-            or "No object box"
-        )
-        motion_box_summary = (
-            "; ".join(
-                (
-                    f"motion at +{region.timestamp_seconds - window.clip_start_seconds:.1f}s: "
-                    f"({region.x1},{region.y1})-({region.x2},{region.y2})"
-                )
-                for region in sorted(
-                    event_motion_regions,
-                    key=lambda item: item.timestamp_seconds,
-                )[:3]
-            )
-            or "No motion region box"
-        )
-        if box_summary == "No object box":
-            box_summary = motion_box_summary
-        elif event_motion_regions:
-            box_summary = f"{box_summary}; {motion_box_summary}"
 
         image_attachment: bytes | None = None
         if include_snapshot:
@@ -439,41 +491,43 @@ def process_video(
                 snapshot = draw_detections(snapshot, (best_detection,))
             if snapshot_regions:
                 snapshot = draw_motion_regions(snapshot, snapshot_regions)
+            if vlm_result is not None and vlm_result.bbox is not None:
+                snapshot = draw_vlm_box(snapshot, vlm_result.bbox, vlm_result.motion_type)
             image_attachment = encode_jpeg(snapshot)
-
-        padding_note = []
-        if window.missing_pre_roll:
-            padding_note.append("pre-roll is shorter than requested")
-        if window.missing_post_roll:
-            padding_note.append("post-roll is shorter than requested")
-        note = "; ".join(padding_note) if padding_note else "Full event padding available"
 
         fields: list[tuple[str, str, bool]] = [
             ("Input clip", str(input_clip_path), False),
             ("Event start", _format_embed_timestamp(event_time), False),
             ("Event end", _format_embed_timestamp(event_end_time), False),
-            ("Motion score", f"{window.peak_score:.5f}", True),
-            ("Motion threshold", f"{detector_config.motion_threshold:.5f}", True),
+            (
+                "Priority",
+                f"P{int(event_priority)} — {priority_display_name(event_priority)}",
+                True,
+            ),
         ]
         if vlm_result is not None:
             fields.append(
                 ("Motion type", vlm_result.motion_type.replace("_", " ").title(), True)
             )
             fields.append(("AI summary", vlm_result.summary, False))
+            if vlm_result.custom_answer:
+                if vlm_result.custom_match is True:
+                    match_tag = "Yes"
+                elif vlm_result.custom_match is False:
+                    match_tag = "No"
+                else:
+                    match_tag = "Unclear"
+                fields.append(
+                    ("Camera check", f"[{match_tag}] {vlm_result.custom_answer}", False)
+                )
         else:
-            fields.extend(
-                [
-                    ("Motion type", "Unverified", True),
-                    ("AI summary", "VLM classification was not run for this event", False),
-                ]
+            fields.append(
+                ("AI summary", "VLM classification was not run for this event", False)
             )
         fields.extend(
             [
-                ("Detected types", object_summary, False),
-                ("Bounding boxes", box_summary, False),
                 ("Merged events", str(window.event_count), True),
                 ("Output clip", str(output_clip_path), False),
-                ("Clip coverage", note, False),
                 ("Disk usage", disk_usage_value(motion_root), False),
             ]
         )
@@ -492,6 +546,8 @@ def process_video(
                     object_sample_fps,
                     keyframe_ts,
                     detector_config.sample_fps,
+                    vlm_bbox=vlm_result.bbox if vlm_result is not None else None,
+                    vlm_label=vlm_result.motion_type if vlm_result is not None else None,
                 )
                 if clip_result is not None:
                     video_attachment, clip_duration, clip_size = clip_result
@@ -517,21 +573,24 @@ def process_video(
                 )
                 continue
 
+            should_ping = event_priority <= min_mention_priority
             send_embed(
                 webhook_url,
-                "Motion detected" if is_important_motion else "Motion detected (unconfirmed)",
+                "Motion detected",
                 fields,
-                color=0xED4245 if is_important_motion else 0xF1C40F,
+                color=priority_color(event_priority),
                 image_attachment=image_attachment,
                 video_attachment=video_attachment,
-                mention_user_id=discord_user_id if is_important_motion else None,
+                mention_user_id=discord_user_id if should_ping else None,
             )
-        if not is_important_motion:
+        if not should_ping:
             logger.info(
                 "Sent Discord embed without a ping for %s window %d "
-                "(type=%s; clip_saved=%s)",
+                "(priority=P%d %s; type=%s; clip_saved=%s)",
                 source,
                 index,
+                int(event_priority),
+                priority_display_name(event_priority),
                 vlm_result.motion_type if vlm_result is not None else "unverified",
                 not suppress_clip,
             )

@@ -73,6 +73,96 @@ def test_example_config_is_valid():
     assert config["input_dirs"]
 
 
+def test_config_validates_include_zones_and_motion_overlap(tmp_path):
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_text(
+        json.dumps(
+            {
+                "input_dirs": [
+                    {
+                        "dir": "/inputs/Garage",
+                        "include_zones": [[[0.1, 0.4], [0.8, 0.5], [0.9, 1.0]]],
+                        "min_object_motion_overlap": 0.08,
+                    }
+                ],
+                "detector": {
+                    "include_zones": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]],
+                    "min_object_motion_overlap": 0.05,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_config(valid_path)
+    assert loaded["input_dirs"][0]["min_object_motion_overlap"] == 0.08
+
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(
+        json.dumps(
+            {
+                "input_dirs": [
+                    {
+                        "dir": "/inputs/Garage",
+                        "include_zones": [[[0.1, 0.2], [0.3, 0.4]]],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="at least 3 normalized"):
+        load_config(bad_path)
+
+    bad_overlap = tmp_path / "bad_overlap.json"
+    bad_overlap.write_text(
+        json.dumps({"detector": {"min_object_motion_overlap": 1.5}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="min_object_motion_overlap must be between"):
+        load_config(bad_overlap)
+
+
+def test_config_validates_allowed_motion_types_and_event_gap(tmp_path):
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_text(
+        json.dumps(
+            {
+                "input_dirs": [
+                    {
+                        "dir": "/inputs/Entrance",
+                        "allowed_motion_types": ["person", "vehicle"],
+                        "event_gap_seconds": 10.0,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_config(valid_path)
+    assert loaded["input_dirs"][0]["allowed_motion_types"] == ["person", "vehicle"]
+    assert loaded["input_dirs"][0]["event_gap_seconds"] == 10.0
+
+    bad_types = tmp_path / "bad_types.json"
+    bad_types.write_text(
+        json.dumps(
+            {"input_dirs": [{"dir": "/inputs/Entrance", "allowed_motion_types": ["ufo"]}]}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unknown motion type"):
+        load_config(bad_types)
+
+    bad_gap = tmp_path / "bad_gap.json"
+    bad_gap.write_text(
+        json.dumps(
+            {"input_dirs": [{"dir": "/inputs/Entrance", "event_gap_seconds": -1}]}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot be negative"):
+        load_config(bad_gap)
+
+
 @pytest.mark.parametrize(
     ("key", "value", "message"),
     [

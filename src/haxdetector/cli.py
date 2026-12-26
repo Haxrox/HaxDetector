@@ -113,6 +113,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_include_zones(zones: Any, field_name: str) -> None:
+    if not isinstance(zones, list):
+        raise ValueError(f"{field_name} must be a list of polygons")
+    for polygon in zones:
+        if not isinstance(polygon, list) or len(polygon) < 3:
+            raise ValueError(
+                f"{field_name} must contain polygons with at least 3 normalized [x, y] points"
+            )
+        for point in polygon:
+            if (
+                not isinstance(point, list)
+                or len(point) != 2
+                or any(
+                    isinstance(coord, bool) or not isinstance(coord, (int, float))
+                    for coord in point
+                )
+            ):
+                raise ValueError(
+                    f"{field_name} must contain polygons with at least 3 normalized [x, y] points"
+                )
+            x, y = float(point[0]), float(point[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError(
+                    f"{field_name} must contain polygons with at least 3 normalized [x, y] points"
+                )
+
+
 def load_config(path: Path) -> dict[str, Any]:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
@@ -150,10 +177,17 @@ def load_config(path: Path) -> dict[str, Any]:
     ):
         raise ValueError("input_dirs must be a non-empty list of input objects")
 
-    input_numeric_keys = {"motion_threshold", "object_confidence_threshold"}
+    input_numeric_keys = {
+        "motion_threshold",
+        "object_confidence_threshold",
+        "min_object_motion_overlap",
+        "event_gap_seconds",
+    }
     allowed_input_keys = {
         "dir", "webhook", "motion_threshold", "object_confidence_threshold",
-        "object_classes", "ignored_motion_types",
+        "object_classes", "ignore_zones", "include_zones",
+        "min_object_motion_overlap", "event_gap_seconds",
+        "ignored_motion_types", "allowed_motion_types", "vlm_prompt",
     }
     for index, item in enumerate(input_dirs or []):
         unknown_input_keys = set(item) - allowed_input_keys
@@ -169,6 +203,11 @@ def load_config(path: Path) -> dict[str, Any]:
         if webhook is not None and (not isinstance(webhook, str) or not webhook.strip()):
             raise ValueError(
                 f"input_dirs[{index}].webhook must be a non-empty string or null"
+            )
+        vlm_prompt = item.get("vlm_prompt")
+        if vlm_prompt is not None and not isinstance(vlm_prompt, str):
+            raise ValueError(
+                f"input_dirs[{index}].vlm_prompt must be a string or null"
             )
         classes = item.get("object_classes")
         if classes is not None:
@@ -186,6 +225,42 @@ def load_config(path: Path) -> dict[str, Any]:
                     f"input_dirs[{index}].object_classes contains unknown COCO class(es): "
                     + ", ".join(sorted(unknown_classes))
                 )
+        ignore_zones = item.get("ignore_zones")
+        if ignore_zones is not None:
+            if not isinstance(ignore_zones, list):
+                raise ValueError(
+                    f"input_dirs[{index}].ignore_zones must be a list of normalized rectangles"
+                )
+            for zone in ignore_zones:
+                if (
+                    not isinstance(zone, list)
+                    or len(zone) != 4
+                    or any(
+                        isinstance(coordinate, bool)
+                        or not isinstance(coordinate, (int, float))
+                        for coordinate in zone
+                    )
+                ):
+                    raise ValueError(
+                        f"input_dirs[{index}].ignore_zones must contain normalized "
+                        "(x1, y1, x2, y2) rectangles"
+                    )
+                x1, y1, x2, y2 = (float(coordinate) for coordinate in zone)
+                if (
+                    not all(0.0 <= coordinate <= 1.0 for coordinate in (x1, y1, x2, y2))
+                    or x1 > x2
+                    or y1 > y2
+                ):
+                    raise ValueError(
+                        f"input_dirs[{index}].ignore_zones must contain normalized "
+                        "(x1, y1, x2, y2) rectangles"
+                    )
+        include_zones = item.get("include_zones")
+        if include_zones is not None:
+            _validate_include_zones(
+                include_zones,
+                f"input_dirs[{index}].include_zones",
+            )
         ignored_types = item.get("ignored_motion_types")
         if ignored_types is not None:
             if (
@@ -200,6 +275,22 @@ def load_config(path: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"input_dirs[{index}].ignored_motion_types contains unknown motion type(s): "
                     + ", ".join(sorted(unknown_types))
+                )
+        allowed_types = item.get("allowed_motion_types")
+        if allowed_types is not None:
+            if (
+                not isinstance(allowed_types, list)
+                or not allowed_types
+                or any(not isinstance(value, str) or not value for value in allowed_types)
+            ):
+                raise ValueError(
+                    f"input_dirs[{index}].allowed_motion_types must be a non-empty list of motion types"
+                )
+            unknown_allowed = set(allowed_types) - MOTION_TYPES
+            if unknown_allowed:
+                raise ValueError(
+                    f"input_dirs[{index}].allowed_motion_types contains unknown motion type(s): "
+                    + ", ".join(sorted(unknown_allowed))
                 )
         for key in input_numeric_keys:
             value = item.get(key)
@@ -220,6 +311,19 @@ def load_config(path: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"input_dirs[{index}].object_confidence_threshold must be "
                     "greater than 0 and less than 1"
+                )
+            if (
+                key == "min_object_motion_overlap"
+                and value is not None
+                and not 0.0 <= value <= 1.0
+            ):
+                raise ValueError(
+                    f"input_dirs[{index}].min_object_motion_overlap must be "
+                    "between 0.0 and 1.0"
+                )
+            if key == "event_gap_seconds" and value is not None and value < 0:
+                raise ValueError(
+                    f"input_dirs[{index}].event_gap_seconds cannot be negative"
                 )
 
     numeric_keys = {
@@ -281,12 +385,19 @@ def load_config(path: Path) -> dict[str, Any]:
             "sample_fps", "resize_width", "history", "variance_threshold",
             "warmup_seconds", "min_component_ratio", "motion_threshold",
             "max_motion_threshold", "min_motion_samples", "event_gap_seconds",
-            "blur_kernel_size", "close_kernel_size", "ignore_shadows", "ignore_zones",
+            "blur_kernel_size", "close_kernel_size", "ignore_shadows",
+            "ignore_zones", "include_zones", "min_object_motion_overlap",
+            "repair_missing_moov", "untrunc_bin", "repair_dir",
+            "repair_timeout_seconds", "repair_reference_map",
         }
         extra = set(detector) - allowed_detector_keys
         if extra:
             raise ValueError("detector has unsupported setting(s): " + ", ".join(sorted(extra)))
-        numeric = allowed_detector_keys - {"ignore_shadows", "ignore_zones"}
+        numeric = allowed_detector_keys - {
+            "ignore_shadows", "ignore_zones", "include_zones",
+            "repair_missing_moov", "untrunc_bin", "repair_dir",
+            "repair_reference_map",
+        }
         for key in numeric:
             value = detector.get(key)
             if value is not None and (
@@ -334,6 +445,32 @@ def load_config(path: Path) -> dict[str, Any]:
                 or zone[1] > zone[3]
             ):
                 raise ValueError("detector.ignore_zones entries must be normalized rectangles")
+        include_zones = detector.get("include_zones")
+        if include_zones is not None:
+            _validate_include_zones(include_zones, "detector.include_zones")
+        min_overlap = detector.get("min_object_motion_overlap")
+        if min_overlap is not None and not 0.0 <= min_overlap <= 1.0:
+            raise ValueError("detector.min_object_motion_overlap must be between 0.0 and 1.0")
+        if "repair_missing_moov" in detector and not isinstance(detector["repair_missing_moov"], bool):
+            raise ValueError("detector.repair_missing_moov must be a boolean")
+        untrunc_bin = detector.get("untrunc_bin")
+        if untrunc_bin is not None and (not isinstance(untrunc_bin, str) or not untrunc_bin.strip()):
+            raise ValueError("detector.untrunc_bin must be a non-empty string")
+        repair_dir = detector.get("repair_dir")
+        if repair_dir is not None and (not isinstance(repair_dir, str) or not repair_dir.strip()):
+            raise ValueError("detector.repair_dir must be a non-empty string or null")
+        repair_timeout = detector.get("repair_timeout_seconds")
+        if repair_timeout is not None and repair_timeout <= 0:
+            raise ValueError("detector.repair_timeout_seconds must be greater than zero")
+        repair_ref_map = detector.get("repair_reference_map")
+        if repair_ref_map is not None:
+            if not isinstance(repair_ref_map, dict) or any(
+                not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+                for k, v in repair_ref_map.items()
+            ):
+                raise ValueError(
+                    "detector.repair_reference_map must map camera names to non-empty paths"
+                )
 
     vlm = config.get("vlm")
     if vlm is not None:
@@ -342,7 +479,7 @@ def load_config(path: Path) -> dict[str, Any]:
         allowed_vlm_keys = {
             "enabled", "base_url", "model", "timeout_seconds", "max_image_width",
             "fail_open", "verify_unclassified_motion", "suppress_false_positives",
-            "ignored_motion_types",
+            "ignored_motion_types", "default_prompt",
         }
         extra = set(vlm) - allowed_vlm_keys
         if extra:
@@ -367,6 +504,9 @@ def load_config(path: Path) -> dict[str, Any]:
             value = vlm.get(key)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError(f"vlm.{key} must be a non-empty string")
+        default_prompt = vlm.get("default_prompt")
+        if default_prompt is not None and not isinstance(default_prompt, str):
+            raise ValueError("vlm.default_prompt must be a string or null")
         timeout = vlm.get("timeout_seconds")
         if timeout is not None and (
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
@@ -398,6 +538,7 @@ def _default_motion_dir(input_dirs: tuple[Path, ...]) -> Path:
 def _build_detector_config(
     raw: dict[str, Any] | None,
     args: argparse.Namespace,
+    config_file: Path | None = None,
 ) -> DetectorConfig:
     defaults = DetectorConfig()
     section = raw or {}
@@ -406,6 +547,11 @@ def _build_detector_config(
     ignore_zones = tuple(
         (float(z[0]), float(z[1]), float(z[2]), float(z[3]))
         for z in (raw_zones or ())
+    )
+    raw_include_zones = section.get("include_zones", defaults.include_zones)
+    include_zones = tuple(
+        tuple((float(p[0]), float(p[1])) for p in polygon)
+        for polygon in (raw_include_zones or ())
     )
 
     sample_fps = (
@@ -464,6 +610,34 @@ def _build_detector_config(
             section.get("ignore_shadows", defaults.ignore_shadows)
         ),
         ignore_zones=ignore_zones,
+        include_zones=include_zones,
+        min_object_motion_overlap=float(
+            section.get("min_object_motion_overlap", defaults.min_object_motion_overlap)
+        ),
+        repair_missing_moov=bool(
+            section.get("repair_missing_moov", defaults.repair_missing_moov)
+        ),
+        untrunc_bin=str(section.get("untrunc_bin", defaults.untrunc_bin)),
+        repair_dir=(
+            _config_path(section["repair_dir"], config_file)
+            if section.get("repair_dir") is not None and config_file is not None
+            else (Path(section["repair_dir"]).expanduser() if section.get("repair_dir") is not None else defaults.repair_dir)
+        ),
+        repair_timeout_seconds=float(
+            section.get("repair_timeout_seconds", defaults.repair_timeout_seconds)
+        ),
+        repair_reference_map=(
+            {
+                key: (
+                    _config_path(value, config_file)
+                    if config_file is not None
+                    else Path(value).expanduser()
+                )
+                for key, value in section["repair_reference_map"].items()
+            }
+            if section.get("repair_reference_map") is not None
+            else defaults.repair_reference_map
+        ),
     )
 
 
@@ -514,6 +688,7 @@ def _build_vlm_config(
             )
         ),
         ignored_motion_types=tuple(section.get("ignored_motion_types") or ()),
+        default_prompt=((section.get("default_prompt") or "").strip() or None),
     )
 
 
@@ -590,7 +765,8 @@ def _log_startup_summary(
     for idx, item in enumerate(input_directories, start=1):
         logger.info(
             "Input [%d/%d]: dir=%s | webhook=%s | motion_threshold=%s | "
-            "object_conf=%s | object_classes=%s",
+            "object_conf=%s | object_classes=%s | ignore_zones=%d | include_zones=%d | "
+            "min_object_motion_overlap=%s | event_gap=%s | allowed_motion_types=%s | vlm_prompt=%s",
             idx,
             len(input_directories),
             item.path,
@@ -602,6 +778,24 @@ def _log_startup_summary(
                 else "global"
             ),
             ",".join(item.object_classes) if item.object_classes else "all",
+            len(item.ignore_zones),
+            len(item.include_zones),
+            (
+                item.min_object_motion_overlap
+                if item.min_object_motion_overlap is not None
+                else "global"
+            ),
+            (
+                f"{item.event_gap_seconds:.1f}s"
+                if item.event_gap_seconds is not None
+                else "global"
+            ),
+            (
+                ",".join(item.allowed_motion_types)
+                if item.allowed_motion_types is not None
+                else "all"
+            ),
+            "custom" if item.vlm_prompt else "built-in",
         )
 
     logger.info(
@@ -609,7 +803,7 @@ def _log_startup_summary(
         "resize_width=%dpx | history=%d | var_threshold=%.1f | warmup=%.1fs | "
         "motion_range=[%.4f, %.4f] | min_samples=%d | min_component_ratio=%.5f | "
         "event_gap=%.1fs | blur_kernel=%d | close_kernel=%d | ignore_shadows=%s | "
-        "ignore_zones=%d",
+        "ignore_zones=%d | include_zones=%d | min_object_motion_overlap=%.3f",
         detector_config.sample_fps,
         detector_config.resize_width,
         detector_config.history,
@@ -624,6 +818,17 @@ def _log_startup_summary(
         detector_config.close_kernel_size,
         detector_config.ignore_shadows,
         len(detector_config.ignore_zones),
+        len(detector_config.include_zones),
+        detector_config.min_object_motion_overlap,
+    )
+    logger.info(
+        "Moov Repair: enabled=%s | untrunc_bin=%s | repair_dir=%s | "
+        "timeout=%.1fs | reference_overrides=%d",
+        detector_config.repair_missing_moov,
+        detector_config.untrunc_bin,
+        detector_config.repair_dir or Path("/tmp/haxdetector-repaired"),
+        detector_config.repair_timeout_seconds,
+        len(detector_config.repair_reference_map or {}),
     )
 
     if object_detector is None:
@@ -649,7 +854,7 @@ def _log_startup_summary(
         logger.info(
             "Stage 3 [VLM Verifier]: ENABLED | endpoint=%s | model=%s | "
             "timeout=%.1fs | max_image_width=%dpx | fail_open=%s | "
-            "verify_unclassified=%s | suppress_false_positives=%s",
+            "verify_unclassified=%s | suppress_false_positives=%s | prompt=%s",
             vlm_config.base_url,
             vlm_config.model,
             vlm_config.timeout_seconds,
@@ -657,6 +862,7 @@ def _log_startup_summary(
             vlm_config.fail_open,
             vlm_config.verify_unclassified_motion,
             vlm_config.suppress_false_positives,
+            "custom" if vlm_config.default_prompt else "built-in",
         )
     logger.info("=========================================")
 
@@ -681,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
             "motion_threshold", config.get("motion_threshold")
         )
     try:
-        detector_config = _build_detector_config(detector_section, args)
+        detector_config = _build_detector_config(detector_section, args, config_file=config_file)
     except (TypeError, ValueError) as error:
         parser.error(str(error))
     args.motion_threshold = detector_config.motion_threshold
@@ -739,7 +945,23 @@ def main(argv: list[str] | None = None) -> int:
                     if item.get("object_classes") is not None
                     else None
                 ),
+                ignore_zones=tuple(
+                    tuple(float(coordinate) for coordinate in zone)
+                    for zone in (item.get("ignore_zones") or ())
+                ),
+                include_zones=tuple(
+                    tuple((float(point[0]), float(point[1])) for point in polygon)
+                    for polygon in (item.get("include_zones") or ())
+                ),
+                min_object_motion_overlap=item.get("min_object_motion_overlap"),
+                event_gap_seconds=item.get("event_gap_seconds"),
                 ignored_motion_types=tuple(item.get("ignored_motion_types") or ()),
+                allowed_motion_types=(
+                    tuple(item["allowed_motion_types"])
+                    if item.get("allowed_motion_types") is not None
+                    else None
+                ),
+                vlm_prompt=((item.get("vlm_prompt") or "").strip() or None),
             )
             for item in (config.get("input_dirs") or [])
         )

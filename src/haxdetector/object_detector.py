@@ -489,6 +489,43 @@ def draw_motion_regions(
     return annotated
 
 
+def draw_vlm_box(
+    frame: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    label: str,
+) -> np.ndarray:
+    annotated = frame.copy()
+    frame_height, frame_width = annotated.shape[:2]
+    x1 = max(0, min(frame_width - 1, bbox[0]))
+    y1 = max(0, min(frame_height - 1, bbox[1]))
+    x2 = max(x1 + 1, min(frame_width, bbox[2]))
+    y2 = max(y1 + 1, min(frame_height, bbox[3]))
+    cv2.rectangle(annotated, (x1, y1), (x2 - 1, y2 - 1), (0, 255, 0), 3)
+    text = f"vlm: {label}"
+    baseline_y = max(24, y1 - 8)
+    cv2.putText(
+        annotated,
+        text,
+        (x1, baseline_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 0, 0),
+        4,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        annotated,
+        text,
+        (x1, baseline_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 255, 0),
+        2,
+        cv2.LINE_AA,
+    )
+    return annotated
+
+
 def extract_frame(
     video_path: Path,
     timestamp_seconds: float,

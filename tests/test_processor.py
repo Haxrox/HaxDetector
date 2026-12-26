@@ -32,7 +32,7 @@ def _install_video_tools(monkeypatch, sent, extract_calls=None):
     if extract_calls is None:
         extract_calls = []
 
-    def fake_extract(_source, destination, start_seconds, end_seconds, *args):
+    def fake_extract(_source, destination, start_seconds, end_seconds, *args, **_kwargs):
         destination.parent.mkdir(parents=True, exist_ok=True)
         extract_calls.append((destination, start_seconds, end_seconds, args))
         duration = end_seconds - start_seconds
@@ -75,7 +75,7 @@ def test_no_motion_sends_no_embed_or_clip(tmp_path, monkeypatch):
     monkeypatch.setattr(
         processor,
         "analyze_video",
-        lambda *_args: VideoAnalysis(120.0, 0.0012, ()),
+        lambda *_args, **_kwargs: VideoAnalysis(120.0, 0.0012, ()),
     )
     _install_video_tools(monkeypatch, sent)
 
@@ -108,7 +108,7 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
     motion_regions = (MotionRegion(105.0, 100, 60, 250, 320, 1920, 1080),)
     analysis_calls = []
 
-    def fake_analyze(*args):
+    def fake_analyze(*args, **_kwargs):
         analysis_calls.append(args)
         return VideoAnalysis(
             300.0,
@@ -120,14 +120,20 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
 
     monkeypatch.setattr(processor, "analyze_video", fake_analyze)
     extract_calls = _install_video_tools(monkeypatch, sent)
-    monkeypatch.setattr(
-        processor,
-        "classify_motion_frame",
-        lambda *_args, **_kwargs: VlmClassification(
+    vlm_calls = []
+
+    def fake_classify(*args, **kwargs):
+        vlm_calls.append((args, kwargs))
+        return VlmClassification(
             True,
             "person",
             "A person crosses the entrance.",
-        ),
+        )
+
+    monkeypatch.setattr(
+        processor,
+        "classify_motion_frame",
+        fake_classify,
     )
 
     clips = processor.process_video(
@@ -158,6 +164,14 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
 
     fields = _field_values(message)
     source_start = processor.source_start_time(source)
+    event_priority = processor.effective_event_priority(
+        detections,
+        VlmClassification(True, "person", "A person crosses the entrance."),
+    )
+    assert clips[0].name.startswith(f"P{int(event_priority)}-")
+    assert source_root.name not in clips[0].name
+    assert "_motion-" in clips[0].name
+    assert clips[0].name.endswith("-01.mp4")
     assert fields["Input clip"] == str(
         Path(source_root.name) / source.relative_to(source_root)
     )
@@ -165,9 +179,15 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
     assert fields["Event start"] == (
         source_start + timedelta(seconds=100)
     ).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-    assert fields["Detected types"] == "car (99%), person (91%)"
-    assert "car at +66.0s: (300,80)-(500,220), 99%" in fields["Bounding boxes"]
-    assert "motion at +65.0s: (100,60)-(250,320)" in fields["Bounding boxes"]
+    for removed in (
+        "Motion score",
+        "Motion threshold",
+        "Bounding boxes",
+        "Detected types",
+        "Clip coverage",
+    ):
+        assert removed not in fields
+    assert vlm_calls[0][1]["stage1_hint"] is None
     assert fields["Motion type"] == "Person"
     assert fields["AI summary"] == "A person crosses the entrance."
     assert "Discord motion clip" in fields
@@ -195,7 +215,7 @@ def test_camera_noise_sends_embed_and_discord_clip_without_ping_or_archive(
     monkeypatch.setattr(
         processor,
         "analyze_video",
-        lambda *_args: VideoAnalysis(
+        lambda *_args, **_kwargs: VideoAnalysis(
             300.0,
             0.01,
             (MotionEvent(100.0, 110.0, 0.01, 105.0),),
@@ -226,7 +246,7 @@ def test_camera_noise_sends_embed_and_discord_clip_without_ping_or_archive(
     assert clips == ()
     assert len(sent) == 1
     message = sent[0]
-    assert message["args"][1] == "Motion detected (unconfirmed)"
+    assert message["args"][1] == "Motion detected"
     assert message["kwargs"]["mention_user_id"] is None
     assert message["kwargs"]["image_attachment"] == b"annotated snapshot"
     assert message["video_exists_during_send"]
@@ -235,7 +255,14 @@ def test_camera_noise_sends_embed_and_discord_clip_without_ping_or_archive(
     assert fields["Motion type"] == "Camera Noise"
     assert fields["AI summary"] == "Rain creates movement near the lens."
     assert fields["Output clip"] == "Clip saving suppressed for unconfirmed motion"
-    assert "motion at +65.0s: (10,20)-(50,60)" in fields["Bounding boxes"]
+    for removed in (
+        "Motion score",
+        "Motion threshold",
+        "Bounding boxes",
+        "Detected types",
+        "Clip coverage",
+    ):
+        assert removed not in fields
     assert not any(call[0].parent == motion_root for call in extract_calls)
 
 
@@ -246,7 +273,7 @@ def test_foliage_wind_is_ignored_for_all_cameras(tmp_path, monkeypatch):
     monkeypatch.setattr(
         processor,
         "analyze_video",
-        lambda *_args: VideoAnalysis(
+        lambda *_args, **_kwargs: VideoAnalysis(
             300.0,
             0.01,
             (MotionEvent(100.0, 110.0, 0.01, 105.0),),
@@ -291,7 +318,7 @@ def test_lighting_shadow_is_ignored_for_garage_camera(tmp_path, monkeypatch):
     monkeypatch.setattr(
         processor,
         "analyze_video",
-        lambda *_args: VideoAnalysis(
+        lambda *_args, **_kwargs: VideoAnalysis(
             300.0,
             0.01,
             (MotionEvent(100.0, 110.0, 0.01, 105.0),),
@@ -336,7 +363,7 @@ def test_unclassified_motion_saves_local_and_discord_clips_without_ping(
     monkeypatch.setattr(
         processor,
         "analyze_video",
-        lambda *_args: VideoAnalysis(
+        lambda *_args, **_kwargs: VideoAnalysis(
             300.0,
             0.01,
             (MotionEvent(100.0, 110.0, 0.01, 105.0),),
@@ -367,7 +394,7 @@ def test_unclassified_motion_saves_local_and_discord_clips_without_ping(
     assert clips[0].is_file()
     assert len(sent) == 1
     message = sent[0]
-    assert message["args"][1] == "Motion detected (unconfirmed)"
+    assert message["args"][1] == "Motion detected"
     assert message["kwargs"]["mention_user_id"] is None
     assert message["video_exists_during_send"]
     assert _field_values(message)["Motion type"] == "Unverified"
@@ -384,7 +411,7 @@ def test_discord_embed_is_skipped_when_motion_clip_cannot_be_encoded(
     monkeypatch.setattr(
         processor,
         "analyze_video",
-        lambda *_args: VideoAnalysis(
+        lambda *_args, **_kwargs: VideoAnalysis(
             300.0,
             0.01,
             (MotionEvent(100.0, 110.0, 0.01, 105.0),),
@@ -395,7 +422,7 @@ def test_discord_embed_is_skipped_when_motion_clip_cannot_be_encoded(
         "classify_motion_frame",
         lambda *_args, **_kwargs: VlmClassification(True, "person", "A person."),
     )
-    monkeypatch.setattr(processor, "_encode_discord_clip", lambda *_args: None)
+    monkeypatch.setattr(processor, "_encode_discord_clip", lambda *_args, **_kwargs: None)
 
     clips = processor.process_video(
         source_root,
@@ -418,7 +445,7 @@ def test_discord_clip_duration_is_adjusted_to_fit_attachment_budget(
     source.write_bytes(b"video")
     calls = []
 
-    def fake_extract(_source, destination, start, end, *args):
+    def fake_extract(_source, destination, start, end, *args, **_kwargs):
         duration = end - start
         calls.append((start, end, args[-2], args[-1]))
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -455,9 +482,68 @@ def test_discord_clip_duration_is_adjusted_to_fit_attachment_budget(
     assert 3.0 < duration < processor.DISCORD_CLIP_MAX_SECONDS
     assert size <= processor.DISCORD_CLIP_MAX_BYTES
     assert size > processor.DISCORD_CLIP_MAX_BYTES * 0.75
-    assert all(start <= 80.0 <= end for start, end, _, _ in calls)
-    assert calls[0][:2] == (78.5, 81.5)
+    assert all(start == 10.0 for start, _end, _, _ in calls)
+    assert calls[0][:2] == (10.0, 13.0)
     assert any(width == 1280 and crf == 28 for _, _, width, crf in calls)
+
+
+def test_allowed_motion_types_only_records_and_sends_matching_confirmed_vlm(
+    tmp_path, monkeypatch
+):
+    source_root, source, motion_root = _source_tree(tmp_path, "Arlo2 - Entrance")
+    sent = []
+    extract_calls = _install_video_tools(monkeypatch, sent)
+    monkeypatch.setattr(
+        processor,
+        "analyze_video",
+        lambda *_args, **_kwargs: VideoAnalysis(
+            300.0,
+            0.05,
+            (MotionEvent(100.0, 110.0, 0.05, 105.0),),
+        ),
+    )
+
+    for vlm_response in (
+        VlmClassification(False, "lighting_shadow", "Shadow moved."),
+        VlmClassification(False, "unverified", "VLM timed out."),
+        VlmClassification(True, "animal", "A cat walked by."),
+    ):
+        monkeypatch.setattr(
+            processor,
+            "classify_motion_frame",
+            lambda *_args, _resp=vlm_response, **_kwargs: _resp,
+        )
+        clips = processor.process_video(
+            source_root,
+            motion_root,
+            source,
+            DetectorConfig(),
+            "https://example.test/motion",
+            allowed_motion_types=("person", "vehicle"),
+            vlm_config=VlmConfig(enabled=True),
+        )
+        assert clips == ()
+        assert sent == []
+        assert extract_calls == []
+
+    monkeypatch.setattr(
+        processor,
+        "classify_motion_frame",
+        lambda *_args, **_kwargs: VlmClassification(
+            True, "person", "A person walked up to the door."
+        ),
+    )
+    clips = processor.process_video(
+        source_root,
+        motion_root,
+        source,
+        DetectorConfig(),
+        "https://example.test/motion",
+        allowed_motion_types=("person", "vehicle"),
+        vlm_config=VlmConfig(enabled=True),
+    )
+    assert len(clips) == 1
+    assert len(sent) == 1
 
 
 def test_each_motion_window_gets_a_separate_embed(tmp_path, monkeypatch):
@@ -470,7 +556,7 @@ def test_each_motion_window_gets_a_separate_embed(tmp_path, monkeypatch):
     monkeypatch.setattr(
         processor,
         "analyze_video",
-        lambda *_args: VideoAnalysis(
+        lambda *_args, **_kwargs: VideoAnalysis(
             500.0,
             0.02,
             (
@@ -507,3 +593,44 @@ def test_each_motion_window_gets_a_separate_embed(tmp_path, monkeypatch):
     assert all(
         not message["kwargs"]["video_attachment"].exists() for message in sent
     )
+
+
+def test_motion_type_omitted_when_vlm_not_run(tmp_path, monkeypatch):
+    source_root, source, motion_root = _source_tree(tmp_path)
+    sent = []
+    detections = (
+        ObjectDetection(105.0, "person", 0.95, 10, 10, 50, 70, 100, 100),
+    )
+    monkeypatch.setattr(
+        processor,
+        "analyze_video",
+        lambda *_args, **_kwargs: VideoAnalysis(
+            300.0,
+            0.02,
+            (MotionEvent(100.0, 110.0, 0.02, 105.0),),
+            detections,
+        ),
+    )
+    _install_video_tools(monkeypatch, sent)
+
+    clips = processor.process_video(
+        source_root,
+        motion_root,
+        source,
+        DetectorConfig(),
+        "https://example.test/default",
+        vlm_config=None,
+    )
+
+    assert len(clips) == 1
+    assert len(sent) == 1
+    fields = _field_values(sent[0])
+    assert "Motion type" not in fields
+    for removed in (
+        "Motion score",
+        "Motion threshold",
+        "Bounding boxes",
+        "Detected types",
+        "Clip coverage",
+    ):
+        assert removed not in fields

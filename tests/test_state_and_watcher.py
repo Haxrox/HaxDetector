@@ -195,6 +195,8 @@ def test_watcher_routes_multiple_input_roots_to_named_output_folders(
         "process_video",
         fake_process,
     )
+    global_zone = (0.0, 0.0, 0.1, 0.1)
+    camera_zone = (0.2, 0.2, 0.3, 0.3)
     watcher = DirectoryWatcher(
         (
             InputDirectory(
@@ -203,6 +205,7 @@ def test_watcher_routes_multiple_input_roots_to_named_output_folders(
                 motion_threshold=0.01,
                 object_confidence_threshold=0.91,
                 object_classes=("person", "car"),
+                ignore_zones=(camera_zone,),
             ),
             InputDirectory(
                 source_two,
@@ -212,7 +215,7 @@ def test_watcher_routes_multiple_input_roots_to_named_output_folders(
         ),
         motion_root,
         state,
-        DetectorConfig(),
+        DetectorConfig(ignore_zones=(global_zone,)),
         "https://example.test/motion",
         stable_seconds=0,
         stable_observations=1,
@@ -259,6 +262,151 @@ def test_watcher_routes_multiple_input_roots_to_named_output_folders(
             source_one.resolve(): 0.01,
             source_two.resolve(): 0.02,
         }
+        assert {
+            args[0]: args[3].ignore_zones for args in calls
+        } == {
+            source_one.resolve(): (global_zone, camera_zone),
+            source_two.resolve(): (global_zone,),
+        }
+    finally:
+        state.close()
+
+
+def test_watcher_run_forever_rescans_while_other_camera_is_busy(tmp_path, monkeypatch):
+    from threading import Event
+    import haxdetector.watcher as watcher_module
+
+    input_parent = tmp_path / "Inputs"
+    cam_a = input_parent / "Cam A"
+    cam_b = input_parent / "Cam B"
+    cam_a.mkdir(parents=True)
+    cam_b.mkdir(parents=True)
+    slow_video = cam_a / "slow.mp4"
+    slow_video.write_bytes(b"slow")
+    fast_video_1 = cam_b / "fast-1.mp4"
+    fast_video_1.write_bytes(b"fast1")
+
+    release_cam_a = Event()
+    stop_event = Event()
+    seen = []
+    lock = Lock()
+
+    def fake_process(_root, _motion_root, source, *_args, **_kwargs):
+        with lock:
+            seen.append(source.name)
+            if source.name == "fast-1.mp4":
+                # Drop a brand-new recording into Cam B while Cam A is still blocked.
+                (cam_b / "fast-2.mp4").write_bytes(b"fast2")
+            elif source.name == "fast-2.mp4":
+                release_cam_a.set()
+                stop_event.set()
+        if source.name == "slow.mp4":
+            release_cam_a.wait(timeout=5)
+        return ()
+
+    monkeypatch.setattr(watcher_module, "process_video", fake_process)
+    state = StateStore(tmp_path / "state.sqlite3")
+    watcher = DirectoryWatcher(
+        (cam_a, cam_b),
+        input_parent / "Motion",
+        state,
+        DetectorConfig(),
+        "https://example.test/motion",
+        stable_seconds=0,
+        stable_observations=1,
+        poll_seconds=0.05,
+    )
+    try:
+        watcher.run_forever(stop_event=stop_event)
+        assert "fast-1.mp4" in seen
+        assert "fast-2.mp4" in seen
+        assert "slow.mp4" in seen
+    finally:
+        state.close()
+
+
+def test_watcher_sends_discord_alert_for_unreadable_video(tmp_path, monkeypatch):
+    from haxdetector.media import CorruptMediaError
+    import haxdetector.watcher as watcher_module
+
+    input_root = tmp_path / "input" / "Front Door"
+    source = input_root / "2026-07-19" / "Front Door-01-02-03.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"corrupt")
+    state = StateStore(tmp_path / "state.sqlite3")
+    sent = []
+
+    def fake_process(*_args, **_kwargs):
+        raise CorruptMediaError(f"ffprobe failed on {source}: moov atom not found")
+
+    monkeypatch.setattr(watcher_module, "process_video", fake_process)
+    monkeypatch.setattr(
+        watcher_module,
+        "send_embed",
+        lambda *args, **kwargs: sent.append((args, kwargs)),
+    )
+    watcher = DirectoryWatcher(
+        InputDirectory(input_root, webhook_url="https://example.test/front-door"),
+        tmp_path / "motion",
+        state,
+        DetectorConfig(),
+        "https://example.test/default",
+        stable_seconds=0,
+        stable_observations=1,
+    )
+    try:
+        assert watcher.scan_once(force_ready=True) == 1
+        assert watcher.scan_once(force_ready=True) == 0
+        assert len(sent) == 1
+        args, kwargs = sent[0]
+        assert args[0] == "https://example.test/front-door"
+        assert args[1] == "Unreadable video skipped"
+        fields = {name: value for name, value, _inline in args[2]}
+        assert fields["Input clip"] == "Front Door/2026-07-19/Front Door-01-02-03.mp4"
+        assert fields["Camera"] == "Front Door"
+        assert fields["File size"] == "7.0 B"
+        assert "moov atom not found" in fields["Reason"]
+        assert kwargs.get("color") == 0xE67E22
+    finally:
+        state.close()
+
+
+def test_watcher_still_skips_unreadable_video_if_discord_alert_fails(
+    tmp_path, monkeypatch
+):
+    from haxdetector.media import CorruptMediaError
+    import haxdetector.watcher as watcher_module
+
+    input_root = tmp_path / "input" / "Garage"
+    source = input_root / "2026-07-19" / "Garage-01-02-03.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"corrupt")
+    state = StateStore(tmp_path / "state.sqlite3")
+
+    monkeypatch.setattr(
+        watcher_module,
+        "process_video",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            CorruptMediaError("empty file")
+        ),
+    )
+    monkeypatch.setattr(
+        watcher_module,
+        "send_embed",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("network down")),
+    )
+    watcher = DirectoryWatcher(
+        input_root,
+        tmp_path / "motion",
+        state,
+        DetectorConfig(),
+        "https://example.test/default",
+        stable_seconds=0,
+        stable_observations=1,
+    )
+    try:
+        assert watcher.scan_once(force_ready=True) == 1
+        assert state.is_complete(source.resolve(), state.fingerprint(source.resolve()))
     finally:
         state.close()
 
