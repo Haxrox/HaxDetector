@@ -169,8 +169,8 @@ def test_important_motion_embed_contains_boxes_and_temporary_video(
         VlmClassification(True, "person", "A person crosses the entrance."),
     )
     assert clips[0].name.startswith(f"P{int(event_priority)}-")
-    assert source_root.name not in clips[0].name
-    assert "_motion-" in clips[0].name
+    assert source_root.name in clips[0].name
+    assert "_motion_" in clips[0].name
     assert clips[0].name.endswith("-01.mp4")
     assert fields["Input clip"] == str(
         Path(source_root.name) / source.relative_to(source_root)

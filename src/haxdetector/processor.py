@@ -425,9 +425,8 @@ def process_video(
         event_time = source_start + timedelta(seconds=window.event_start_seconds)
         event_end_time = source_start + timedelta(seconds=window.event_end_seconds)
         stamp = format_event_timestamp(event_time)
-        original_time = _original_time_token(source, source_root, source_start)
         destination = output_dir / (
-            f"P{int(event_priority)}-{original_time}_motion-{stamp}-{index:02d}.mp4"
+            f"P{int(event_priority)}-{source.stem}_motion_{stamp}-{index:02d}.mp4"
         )
         clip_motion_regions = tuple(
             region
